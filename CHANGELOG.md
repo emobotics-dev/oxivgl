@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`oxivgl::demo` did not compile on any allocator but LVGL's own.** 0.9.1
+  added `layer_chunk_available` between `free_heap`'s `#[cfg(lvgl_builtin_malloc)]`
+  and the function it gated, so the attribute moved to the new helper. With
+  `LV_USE_STDLIB_MALLOC` set to anything but `LV_STDLIB_BUILTIN`, `free_heap`
+  was then defined twice and `layer_chunk_available` not at all: an application
+  on the C library's allocator that enabled `LV_USE_DEMO_BENCHMARK` (korvo1-bsp's
+  examples) failed with E0428/E0425 inside this crate. The helper now sits above
+  `free_heap`'s docs and exists under every allocator, as its own doc says it
+  should, and CI builds the demo a second time on the benchmark configuration
+  with `LV_USE_STDLIB_MALLOC` rewritten to `LV_STDLIB_CLIB` — the existing leg
+  only ever compiled the builtin side of that cfg.
+
 ## [0.9.2] — 2026-09-12
 
 ### Fixed
