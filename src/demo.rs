@@ -576,20 +576,14 @@ fn peak_heap_bytes() -> Option<usize> {
 /// fragmentation — the contiguity check beside it covers that.
 const BENCHMARK_HEAP_BYTES: usize = 64 * 1024;
 
-/// Free heap across every registered pool, or `None` when LVGL is not using its
-/// own allocator and there is nothing to measure.
-///
-/// The counterpart to the compile-time guard removed from `lv_demo_widgets.c`:
-/// that one read `LV_MEM_SIZE`, which cannot see a pool added by
-/// `lv_mem_add_pool`; this reads what is actually free right now.
-#[cfg(lvgl_builtin_malloc)]
 /// Ask the allocator that will actually serve a layer buffer for one chunk.
 ///
 /// Which allocator that is depends on configuration: `install_draw_buf_guard`
 /// routes draw buffers to the Rust allocator once a runtime pool is registered,
 /// so `lv_mem_monitor` can report a healthy pool while the allocator that
 /// matters cannot place a chunk. Probing the registered callback tests the
-/// configured path instead of describing a different one.
+/// configured path instead of describing a different one — so it exists under
+/// every allocator configuration, not only LVGL's own.
 fn layer_chunk_available(chunk: usize) -> bool {
     // SAFETY: valid after `lv_init`, which the caller established.
     let handlers = unsafe { lv_draw_buf_get_handlers() };
@@ -614,6 +608,13 @@ fn layer_chunk_available(chunk: usize) -> bool {
     true
 }
 
+/// Free heap across every registered pool, or `None` when LVGL is not using its
+/// own allocator and there is nothing to measure.
+///
+/// The counterpart to the compile-time guard removed from `lv_demo_widgets.c`:
+/// that one read `LV_MEM_SIZE`, which cannot see a pool added by
+/// `lv_mem_add_pool`; this reads what is actually free right now.
+#[cfg(lvgl_builtin_malloc)]
 fn free_heap() -> Option<(usize, usize)> {
     let mut mon = core::mem::MaybeUninit::<lv_mem_monitor_t>::uninit();
     // SAFETY: `lv_mem_monitor` fills the struct it is given; valid after
