@@ -173,6 +173,30 @@ jobs:
           # nowhere. run_docs.sh reads DEP_LV_CONFIG_PATH from the environment.
           ./run_docs.sh --check
 
+      # The same demo on the C library's allocator. `oxivgl::demo` has code on
+      # both sides of `cfg(lvgl_builtin_malloc)`, and the leg above only ever
+      # compiled one of them: 0.9.1 and 0.9.2 shipped a misplaced attribute that
+      # broke every non-builtin build of the demo, and nothing here noticed.
+      #
+      # The configuration is derived, not committed: the benchmark `lv_conf.h`
+      # with its allocator line rewritten, so the two cannot drift. It has to be
+      # a real copy rather than a header that includes the original, because
+      # `oxivgl-build` reads `LV_COLOR_DEPTH` from the file's text. It lives in a
+      # fresh directory of its own, never under `target/`: `oxivgl-sys` compiles
+      # the C it finds in the configuration directory, so a build tree beneath it
+      # would be swept into the LVGL build.
+      - name: Benchmark demo (C library allocator)
+        run: |
+          conf="$(mktemp -d)"
+          sed 's/^#define LV_USE_STDLIB_MALLOC .*/#define LV_USE_STDLIB_MALLOC    LV_STDLIB_CLIB/' \
+            examples/conf-benchmark/lv_conf.h > "$conf/lv_conf.h"
+          grep -q '^#define LV_USE_STDLIB_MALLOC    LV_STDLIB_CLIB' "$conf/lv_conf.h"
+          export DEP_LV_CONFIG_PATH="$conf"
+          export CARGO_TARGET_DIR="$PWD/target/benchmark-clib"
+          cargo +nightly test --target x86_64-unknown-linux-gnu --lib demo::
+          cargo +nightly build --target x86_64-unknown-linux-gnu \
+            --features demo-benchmark --example demo_benchmark
+
       # Catches undocumented public items *and* doc-build failures. A broken
       # intra-doc link produces no HTML at all, which previously shipped a
       # module missing from docs.rs without failing anything.
