@@ -519,6 +519,19 @@ impl Ui {
         delay
     }
 
+    /// One fixed-rate frame: make the refresh timer due, then run LVGL's timers,
+    /// which draws what is invalid now. The only place the handler runs.
+    fn draw_beat(&self) {
+        if !self.ready.load(Ordering::Acquire) {
+            return;
+        }
+        crate::display::refresh_timer_ready();
+        self.timer_handler();
+        if self.present_blocks {
+            crate::scanout::wait_presented();
+        }
+    }
+
     /// Apply `cfg`'s redraw period and create `view` on the active screen.
     ///
     /// [`DISPLAY_READY`] must already have been signalled — await
@@ -578,7 +591,7 @@ impl Ui {
     /// Combined [`Navigator`](crate::navigator::Navigator) loop — [`run`](Self::run)
     /// with push/pop/replace/modal transitions. Never returns.
     pub async fn run_nav(self, initial: impl View, cfg: RenderConfig) -> ! {
-        run_app_nav_inner(&self, cfg, initial, None, None, false, true, no_wake).await
+        run_app_nav_inner(&self, cfg, initial, None, None, false, true, None, no_wake).await
     }
 
     /// Split loop: [`bind`](Self::bind), then poll `view` and sleep. Never
@@ -614,7 +627,7 @@ impl Ui {
     /// with push/pop/replace/modal transitions. Never returns and never draws;
     /// pair it with an idle-hook [`refresh`](Self::refresh).
     pub async fn run_events_nav(&'static self, initial: impl View, cfg: RenderConfig) -> ! {
-        run_app_nav_inner(self, cfg, initial, None, None, false, false, no_wake).await
+        run_app_nav_inner(self, cfg, initial, None, None, false, false, None, no_wake).await
     }
 
     /// [`run_events_nav`](Self::run_events_nav) with an **encoder** input
@@ -639,6 +652,7 @@ impl Ui {
             Some(encoder),
             true,
             false,
+            None,
             || encoder.wait(),
         )
         .await
@@ -871,6 +885,7 @@ pub async fn run_app_nav<const BYTES: usize>(
         None,
         false,
         true,
+        None,
         no_wake,
     )
     .await
@@ -911,6 +926,7 @@ pub async fn run_app_nav_keypad<const BYTES: usize>(
         None,
         false,
         true,
+        None,
         no_wake,
     )
     .await
@@ -949,6 +965,7 @@ where
         None,
         true,
         true,
+        None,
         wake,
     )
     .await
@@ -992,6 +1009,37 @@ pub async fn run_app_nav_encoder<const BYTES: usize>(
         Some(encoder),
         true,
         true,
+        None,
+        || encoder.wait(),
+    )
+    .await
+}
+
+/// [`run_app_nav_encoder`] at a fixed frame rate: every `period_ms` the views
+/// are polled and the frame is drawn straight away, on an absolute beat.
+///
+/// Every frame shows the newest values, the rate does not sag with load, and a
+/// frame that overruns its beat costs one late frame, never a queue of them.
+/// Input is read as it arrives and drawn on the next beat. LVGL's timers run
+/// only on the beat, so animations advance once per frame.
+pub async fn run_app_nav_encoder_fixed<const BYTES: usize>(
+    w: i32,
+    h: i32,
+    bufs: &'static mut LvglBuffers<BYTES>,
+    initial: impl View,
+    encoder: &'static crate::indev::EncoderState,
+    period_ms: u32,
+) -> ! {
+    let ui = Ui::init(w, h, Buffers::partial(bufs));
+    run_app_nav_inner(
+        &ui,
+        RenderConfig::default(),
+        initial,
+        None,
+        Some(encoder),
+        true,
+        true,
+        Some(embassy_time::Duration::from_millis(u64::from(period_ms.max(1)))),
         || encoder.wait(),
     )
     .await
@@ -1012,6 +1060,9 @@ fn no_wake() -> core::future::Pending<()> {
 /// `drive_refresh` picks the loop shape: `true` is the combined loop, which
 /// calls [`Ui::refresh`] itself; `false` is the split loop, which only reads
 /// the delay `refresh` published from the render thread's idle hook.
+///
+/// `frame` (combined loop only) replaces both cadences with one fixed beat:
+/// poll the views, then draw at once. See [`run_app_nav_encoder_fixed`].
 async fn run_app_nav_inner<Fut>(
     ui: &Ui,
     cfg: RenderConfig,
@@ -1020,6 +1071,7 @@ async fn run_app_nav_inner<Fut>(
     encoder: Option<&'static crate::indev::EncoderState>,
     event_mode: bool,
     drive_refresh: bool,
+    frame: Option<embassy_time::Duration>,
     wake: impl Fn() -> Fut,
 ) -> !
 where
@@ -1068,45 +1120,75 @@ where
 
     let update_period = embassy_time::Duration::from_millis(cfg.update_period_ms);
     let mut next_update = embassy_time::Instant::now();
+    // The refresh timer runs at the beat's period, so sysmon's FPS clamp holds;
+    // it only fires inside `draw_beat`, the one place the handler runs.
+    if let Some(period) = frame
+        && !crate::display::set_refresh_period(period.as_millis() as u32)
+    {
+        warn!("fixed frame rate: could not set the refresh period");
+    }
+    let mut beat = embassy_time::Instant::now();
     loop {
-        // Poll views on their own cadence, decoupled from the redraw rate.
-        // `wake` (input arrived) also forces a poll, so a keypress is not held
-        // for up to a full update period before the view sees it.
-        let mut poll_now = embassy_time::Instant::now() >= next_update;
-
-        // Frame pacing. The combined loop redraws here and then sleeps, so its
-        // wait is capped by `max_idle_ms` to stop a whole period elapsing
-        // before the next redraw. The split loop redraws from the idle hook
-        // and instead waits until LVGL's own absolute due time — see
-        // [`Ui::next_wake`] for why a duration would be a cycle stale.
-        let budget = if drive_refresh {
-            let delay = ui.refresh() as u64;
-            // A scan-out redraw already waited for the panel, so a sleep on top
-            // would only cost frame rate — poll input without one (budget 0).
-            if ui.present_blocks {
-                0
-            } else {
-                delay.min(cfg.max_idle_ms).max(1)
+        let mut poll_now;
+        if let Some(period) = frame {
+            // Sleep to the beat. Input arriving meanwhile is read now and drawn
+            // on the beat, like every other change.
+            loop {
+                let left = beat.saturating_duration_since(embassy_time::Instant::now()).as_millis();
+                if left == 0 {
+                    break;
+                }
+                if wait_wake(left, wake()).await {
+                    if let Some(kp) = &keypad_dev {
+                        kp.read();
+                    }
+                    if let Some(enc) = &encoder_dev {
+                        enc.read();
+                    }
+                }
             }
-        } else {
-            let wake_at = ui.next_wake(next_update);
-            wake_at
-                .saturating_duration_since(embassy_time::Instant::now())
-                .as_millis()
-                .max(1)
-        };
-
-        // Input is read on every buffer kind: whether the present blocks is a
-        // property of the *frame wait*, and must not decide whether a keypress
-        // is ever seen.
-        if wait_wake(budget, wake()).await {
-            if let Some(kp) = &keypad_dev {
-                kp.read();
-            }
-            if let Some(enc) = &encoder_dev {
-                enc.read();
-            }
+            beat = beat_after(beat, period, embassy_time::Instant::now());
             poll_now = true;
+        } else {
+            // Poll views on their own cadence, decoupled from the redraw rate.
+            // `wake` (input arrived) also forces a poll, so a keypress is not held
+            // for up to a full update period before the view sees it.
+            poll_now = embassy_time::Instant::now() >= next_update;
+
+            // Frame pacing. The combined loop redraws here and then sleeps, so its
+            // wait is capped by `max_idle_ms` to stop a whole period elapsing
+            // before the next redraw. The split loop redraws from the idle hook
+            // and instead waits until LVGL's own absolute due time — see
+            // [`Ui::next_wake`] for why a duration would be a cycle stale.
+            let budget = if drive_refresh {
+                let delay = ui.refresh() as u64;
+                // A scan-out redraw already waited for the panel, so a sleep on top
+                // would only cost frame rate — poll input without one (budget 0).
+                if ui.present_blocks {
+                    0
+                } else {
+                    delay.min(cfg.max_idle_ms).max(1)
+                }
+            } else {
+                let wake_at = ui.next_wake(next_update);
+                wake_at
+                    .saturating_duration_since(embassy_time::Instant::now())
+                    .as_millis()
+                    .max(1)
+            };
+
+            // Input is read on every buffer kind: whether the present blocks is a
+            // property of the *frame wait*, and must not decide whether a keypress
+            // is ever seen.
+            if wait_wake(budget, wake()).await {
+                if let Some(kp) = &keypad_dev {
+                    kp.read();
+                }
+                if let Some(enc) = &encoder_dev {
+                    enc.read();
+                }
+                poll_now = true;
+            }
         }
 
         if !poll_now {
@@ -1151,7 +1233,22 @@ where
 
         // Auto-dismiss expired toasts; self-heal if the slot was orphaned.
         nav.tick_toast();
+
+        if frame.is_some() {
+            ui.draw_beat();
+        }
     }
+}
+
+/// The beat after `prev`: on the grid, unless `now` already passed it, in which
+/// case the grid restarts from `now` -- one late frame, never a backlog.
+fn beat_after(
+    prev: embassy_time::Instant,
+    period: embassy_time::Duration,
+    now: embassy_time::Instant,
+) -> embassy_time::Instant {
+    let next = prev + period;
+    if now >= next { now + period } else { next }
 }
 
 #[cfg(test)]
@@ -1174,6 +1271,38 @@ mod tests {
             self.updates += 1;
             Ok(NavAction::None)
         }
+    }
+
+    // -- beat_after -----------------------------------------------------------
+
+    #[test]
+    fn a_beat_on_time_stays_on_the_grid() {
+        let p = TimeDuration::from_millis(100);
+        let prev = Instant::from_millis(1_000);
+        assert_eq!(beat_after(prev, p, prev), Instant::from_millis(1_100));
+        // Woken a little late: the next beat is still on the grid, not shifted.
+        assert_eq!(beat_after(prev, p, Instant::from_millis(1_030)), Instant::from_millis(1_100));
+    }
+
+    /// The regression this guards: scheduling `now + period` after the work
+    /// made the real period `period + draw time` (~140 ms for a 100 ms beat).
+    #[test]
+    fn the_grid_does_not_drift_by_the_draw_time() {
+        let p = TimeDuration::from_millis(100);
+        let mut beat = Instant::from_millis(0);
+        for _ in 0..50 {
+            let woke = beat + TimeDuration::from_millis(40); // 40 ms of drawing
+            beat = beat_after(beat, p, woke);
+        }
+        assert_eq!(beat, Instant::from_millis(5_000));
+    }
+
+    #[test]
+    fn a_lost_beat_restarts_the_grid_instead_of_queueing() {
+        let p = TimeDuration::from_millis(100);
+        let prev = Instant::from_millis(1_000);
+        let late = Instant::from_millis(1_350);
+        assert_eq!(beat_after(prev, p, late), Instant::from_millis(1_450));
     }
 
     // -- RenderConfig::with_target_fps -------------------------------------

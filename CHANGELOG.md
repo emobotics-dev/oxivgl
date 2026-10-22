@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`view::run_app_nav_encoder_fixed(…, period_ms)`: a fixed frame rate.**
+  Each beat polls the views and draws at once, on an absolute grid, so every
+  frame shows the newest values and the rate does not sag with load. A frame
+  that overruns its beat costs one late frame, never a queue of them. The
+  default loops schedule the next poll at `now + period` after the draw, so the
+  real period was the target plus the draw time: a 100 ms setting drew every
+  ~140-170 ms, a 30 ms one every ~45-58 ms, measured on an ESP32 meter page.
+  With the fixed beat it holds 100-102 ms. LVGL's refresh timer keeps the beat's
+  period, so `lv_sysmon` FPS stays right, and runs only on the beat.
+
 ### Fixed
 
 - **`oxivgl::demo` did not compile on any allocator but LVGL's own.** 0.9.1
