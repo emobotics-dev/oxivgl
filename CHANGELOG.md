@@ -19,6 +19,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   With the fixed beat it holds 100-102 ms. LVGL's refresh timer keeps the beat's
   period, so `lv_sysmon` FPS stays right, and runs only on the beat.
 
+### Changed
+
+- **LVGL patch 0007: `lv_draw_line` creates no task for a line outside the
+  clip area.** Every line used to be built, evaluated and dispatched as a draw
+  task, then clipped to nothing by the renderer. A widget that draws many lines
+  pays that per line in every dirty area: an `lv_scale` with 16 ticks under a
+  gliding label cost ~30 line tasks per frame. On an ESP32 meter page that
+  redraws every frame, frame time 29.7 -> 25.5 ms (-14 %). A line with a drop
+  shadow is still drawn, since the shadow may reach in.
+
 ### Fixed
 
 - **An encoder burst no longer loses turns or reorders them against clicks.**

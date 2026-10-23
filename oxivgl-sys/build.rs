@@ -887,6 +887,7 @@ const LVGL_PATCHES: &[(&str, &str)] = &[
     ("0004-demo-guards-see-a-second-pool.patch", include_str!("patches/0004-demo-guards-see-a-second-pool.patch")),
     ("0005-benchmark-reset-scene-accumulators.patch", include_str!("patches/0005-benchmark-reset-scene-accumulators.patch")),
     ("0006-event-list-allocator-routing.patch", include_str!("patches/0006-event-list-allocator-routing.patch")),
+    ("0007-draw-line-clip-cull.patch", include_str!("patches/0007-draw-line-clip-cull.patch")),
 ];
 
 /// Hash of the whole patch set, stamped into an extracted tree so a later build
