@@ -21,6 +21,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An encoder burst no longer loses turns or reorders them against clicks.**
+  Turns and clicks were separate counters, and a read that reported a click
+  PRESSED carried every pending turn, which LVGL discards on a pressed read:
+  `turn(1); turn(1); click()` before one read clicked the OLD focus, and
+  `click(); turn(1)` lost its order. `EncoderState` now queues events in
+  arrival order (consecutive turns merge) and the read callback delivers one
+  per read, draining a burst within one `lv_indev_read`. A full queue is
+  counted and logged. Found by reading the read callback; reproduced by two
+  host tests, no device failure traced to it yet.
+
 - **`oxivgl::demo` did not compile on any allocator but LVGL's own.** 0.9.1
   added `layer_chunk_available` between `free_heap`'s `#[cfg(lvgl_builtin_malloc)]`
   and the function it gated, so the attribute moved to the new helper. With
