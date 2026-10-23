@@ -19,7 +19,8 @@ use oxivgl_sys::{
     lv_display_create, lv_display_get_refr_timer,
     lv_display_render_mode_t_LV_DISPLAY_RENDER_MODE_DIRECT,
     lv_display_render_mode_t_LV_DISPLAY_RENDER_MODE_PARTIAL, lv_display_set_buffers,
-    lv_display_set_color_format, lv_display_set_flush_cb, lv_display_t, lv_timer_set_period,
+    lv_display_set_color_format, lv_display_set_flush_cb, lv_display_t, lv_timer_ready,
+    lv_timer_set_period,
 };
 
 /// Number of pixel rows per render stripe. Large value trades stack RAM for fewer flush calls.
@@ -170,6 +171,22 @@ pub fn set_refresh_period(ms: u32) -> bool {
         lv_timer_set_period(timer, ms);
     }
     true
+}
+
+/// Make the refresh timer due now, so the next `lv_timer_handler` draws. For a
+/// loop that runs the handler only on its own beat. A no-op before the display.
+pub(crate) fn refresh_timer_ready() {
+    let disp = ACTIVE_DISPLAY.load(Ordering::Acquire);
+    if disp.is_null() {
+        return;
+    }
+    // SAFETY: `disp` came from `lv_display_create`; called on the LVGL task.
+    unsafe {
+        let timer = lv_display_get_refr_timer(disp);
+        if !timer.is_null() {
+            lv_timer_ready(timer);
+        }
+    }
 }
 
 /// Register draw buffers with LVGL and wire the matching flush path.

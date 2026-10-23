@@ -72,7 +72,7 @@ oxivgl is under active development. Even if it has reached some degree of maturi
 |------|--------|------|
 | `View` | `view` | Trait: `create()` builds UI into a container, `update()` refreshes per tick (returns `NavAction`), `on_event()` handles input |
 | `Ui` | `view` | Display setup (`init()`) split from the blocking `refresh()` step and the async `run_events()` / `run_events_nav()` event loop |
-| `RenderConfig` | `view` | Render cadence — `with_target_fps()`, `with_update_period_ms()` |
+| `RenderConfig` | `view` | Render cadence — `with_target_fps()`, `with_update_period_ms()`. For a fixed frame rate (poll + draw on one absolute beat) use `run_app_nav_encoder_fixed()` |
 | `FlushSync` | `flush_pipeline` | The render↔flush blocking handoff, supplied by the application: `WaitiFlushSync` (default) or `SemaphoreFlushSync` (`rtos-sem`) |
 | `LvglDriver` | `driver` | Zero-sized init token — proves `lv_init()` was called |
 | `SdlBuilder` | `driver` | Builder for SDL-backed driver: `.sdl(w,h).title().mouse().build()` |

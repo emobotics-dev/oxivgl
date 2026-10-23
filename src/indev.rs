@@ -81,11 +81,12 @@
 //! wires the wake for you.
 
 use alloc::boxed::Box;
+use core::cell::RefCell;
 use core::ffi::c_void;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
 use embassy_sync::signal::Signal;
 use oxivgl_sys::*;
 
@@ -150,10 +151,19 @@ impl Indev {
 /// without dropping any before the render loop drains them.
 const KEYPAD_QUEUE_CAP: usize = 8;
 
-/// Maximum outstanding one-shot encoder clicks (see [`EncoderState::click`]) —
-/// far more than a human can queue before the render loop drains them, so a
-/// dropped click only means the UI was already wedged.
-const ENCODER_CLICK_CAP: usize = 8;
+/// Encoder events held in order between two reads (see [`EncoderState`]).
+/// Consecutive turns merge into one, so this bounds the number of turn/click
+/// ALTERNATIONS, far more than a human can queue between reads; an overflow
+/// is counted and logged, never silent.
+const ENCODER_QUEUE_CAP: usize = 16;
+
+/// One encoder input, as the producer gave it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EncoderEvent {
+    Turn(i32),
+    Click,
+    LongPress,
+}
 
 /// Lock-free key state shared between an input producer and a [`KeypadIndev`].
 ///
@@ -531,11 +541,11 @@ unsafe extern "C" fn keypad_read_cb(indev: *mut lv_indev_t, data: *mut lv_indev_
 /// edges. There is no held level to report, so nothing here is a level.
 ///
 /// **Turn** ([`turn`](Self::turn)) — a signed step delta, `-1` per counter-
-/// clockwise detent (or a "−" button tap), `+1` per clockwise. Deltas
-/// **accumulate** until LVGL next reads the device, so N steps in a burst move
+/// clockwise detent (or a "−" button tap), `+1` per clockwise. Consecutive
+/// turns **merge** until LVGL next reads the device, so N steps in a burst move
 /// N — and a *multi-tap* event carries its own count, so a double-tap "+" maps
-/// straight to `turn(2)`. LVGL applies the accumulated delta as `enc_diff`;
-/// there is no auto-repeat.
+/// straight to `turn(2)`. LVGL applies the merged delta as `enc_diff`; there is
+/// no auto-repeat. Turns, clicks and long presses keep their arrival order.
 ///
 /// **Click** ([`click`](Self::click)) — one discrete *short* press of the push
 /// button, delivered to LVGL as a single PRESSED → RELEASED pulse. On an
@@ -586,23 +596,19 @@ unsafe extern "C" fn keypad_read_cb(indev: *mut lv_indev_t, data: *mut lv_indev_
 /// # Ok(()) }
 /// ```
 pub struct EncoderState {
-    /// Accumulated signed turn delta not yet delivered to LVGL. The producer
-    /// adds with [`turn`](Self::turn); the read callback drains it into
-    /// `enc_diff`. Widened to `i32` so a burst cannot overflow LVGL's `i16`
-    /// field mid-accumulation — the callback clamps and carries any remainder.
-    turn: AtomicI32,
-    /// Count of queued one-shot clicks not yet delivered. Each is reported to
-    /// LVGL as a PRESSED then RELEASED across successive reads (a short click).
-    /// A count, not a bool, so a rapid second click is never dropped.
-    clicks: AtomicUsize,
+    /// Undelivered input, IN THE ORDER IT ARRIVED. Turns and clicks used to be
+    /// separate counters, which lost their order, and a read that reported a
+    /// click PRESSED also carried every pending turn, which LVGL discards on a
+    /// pressed read (`lv_indev.c`, "steps are valid only with released
+    /// button"): a `+ + OK` burst clicked the old focus. One event per read
+    /// now, so neither happens.
+    queue: Mutex<CriticalSectionRawMutex, RefCell<heapless::Deque<EncoderEvent, ENCODER_QUEUE_CAP>>>,
     /// Release phase of a click just reported PRESSED: the next read reports it
     /// RELEASED, so the button is never held across reads and LVGL sees a short
     /// click (not a synthesized long press).
     release_pending: AtomicBool,
-    /// A decoded long press awaiting delivery. The read callback consumes it and
-    /// toggles edit mode on the focused group directly (LVGL's long-press
-    /// action), rather than through a held button it would have to time.
-    long_press: AtomicBool,
+    /// Events refused because the queue was full, since the last read.
+    dropped: AtomicU32,
     /// Wake for the LVGL task: fired by every producer call so the event-driven
     /// render loop reads immediately instead of on a poll timer. Latching, so a
     /// signal raised between waits is never lost.
@@ -622,10 +628,9 @@ impl EncoderState {
     /// `static ENC: EncoderState = EncoderState::new();`
     pub const fn new() -> Self {
         Self {
-            turn: AtomicI32::new(0),
-            clicks: AtomicUsize::new(0),
+            queue: Mutex::new(RefCell::new(heapless::Deque::new())),
             release_pending: AtomicBool::new(false),
-            long_press: AtomicBool::new(false),
+            dropped: AtomicU32::new(0),
             notify: Signal::new(),
         }
     }
@@ -635,7 +640,22 @@ impl EncoderState {
     /// burst of N moves N steps and a multi-tap event maps straight to its
     /// count (`turn(2)` for a double-tap) — LVGL adds no repeat.
     pub fn turn(&self, steps: i32) {
-        self.turn.fetch_add(steps, Ordering::Relaxed);
+        self.queue.lock(|q| {
+            let mut q = q.borrow_mut();
+            if let Some(EncoderEvent::Turn(n)) = q.back_mut() {
+                *n = n.saturating_add(steps);
+            } else if q.push_back(EncoderEvent::Turn(steps)).is_err() {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        self.notify.signal(());
+    }
+
+    fn push(&self, event: EncoderEvent) {
+        let full = self.queue.lock(|q| q.borrow_mut().push_back(event).is_err());
+        if full {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
         self.notify.signal(());
     }
 
@@ -644,14 +664,10 @@ impl EncoderState {
     /// focused widget). Lock-free and best-effort; call once per decoded press
     /// event (a long press is app-routed, not a click — see the type docs).
     ///
-    /// Saturates at a small cap of outstanding clicks — far more than a human
-    /// can queue before the render loop drains them, so a dropped click only
-    /// means the UI was already wedged. Single-producer.
+    /// Delivered in order with turns: `turn(1); click()` clicks the NEXT
+    /// widget, `click(); turn(1)` turns inside the clicked one.
     pub fn click(&self) {
-        if self.clicks.load(Ordering::Relaxed) < ENCODER_CLICK_CAP {
-            self.clicks.fetch_add(1, Ordering::Relaxed);
-        }
-        self.notify.signal(());
+        self.push(EncoderEvent::Click);
     }
 
     /// Deliver a decoded **long press** of the OK/center button: on the next
@@ -663,8 +679,7 @@ impl EncoderState {
     /// `ButtonAction::Long` on the center button). It is a direct route into
     /// LVGL's group state, not a button hold — see the type docs.
     pub fn long_press(&self) {
-        self.long_press.store(true, Ordering::Relaxed);
-        self.notify.signal(());
+        self.push(EncoderEvent::LongPress);
     }
 
     /// Await the next producer input (turn / click / long press). The
@@ -679,41 +694,23 @@ impl EncoderState {
     /// drain via [`EncoderIndev::read`]: a pending turn delta, a queued click,
     /// a click mid release-phase, or a pending long press.
     pub fn has_pending(&self) -> bool {
-        self.turn.load(Ordering::Acquire) != 0
-            || self.clicks.load(Ordering::Acquire) != 0
-            || self.release_pending.load(Ordering::Acquire)
-            || self.long_press.load(Ordering::Acquire)
+        self.release_pending.load(Ordering::Acquire) || self.queue.lock(|q| !q.borrow().is_empty())
     }
 
-    /// Consumer side (read callback): take up to one `i16` worth of accumulated
-    /// turn delta, returning it and whether a remainder is left (which only
-    /// happens after an implausibly large burst). The remainder stays in the
-    /// accumulator for the next read.
-    fn drain_turn(&self) -> (i16, bool) {
-        let acc = self.turn.load(Ordering::Acquire);
-        if acc == 0 {
-            return (0, false);
-        }
-        let delivered = acc.clamp(i16::MIN as i32, i16::MAX as i32);
-        // Subtract exactly what we deliver; any concurrent `turn` adds survive.
-        self.turn.fetch_sub(delivered, Ordering::Relaxed);
-        (delivered as i16, delivered != acc)
-    }
-
-    /// Consumer side: pop one queued click, or `false` if none.
-    fn take_click(&self) -> bool {
-        if self.clicks.load(Ordering::Relaxed) == 0 {
-            return false;
-        }
-        // Only the read callback (single consumer) decrements; concurrent
-        // producer `click`s only add, so this never underflows.
-        self.clicks.fetch_sub(1, Ordering::Relaxed);
-        true
-    }
-
-    /// Consumer side: take a pending long press, or `false` if none.
-    fn take_long_press(&self) -> bool {
-        self.long_press.swap(false, Ordering::AcqRel)
+    /// Consumer side (read callback): the next event, with a turn taken at most
+    /// one `i16` at a time (the remainder stays first in line).
+    fn pop(&self) -> Option<EncoderEvent> {
+        self.queue.lock(|q| {
+            let mut q = q.borrow_mut();
+            match q.front_mut() {
+                Some(EncoderEvent::Turn(n)) if *n != (*n).clamp(i16::MIN as i32, i16::MAX as i32) => {
+                    let part = (*n).clamp(i16::MIN as i32, i16::MAX as i32);
+                    *n -= part;
+                    Some(EncoderEvent::Turn(part))
+                }
+                _ => q.pop_front(),
+            }
+        })
     }
 }
 
@@ -744,8 +741,7 @@ impl Default for EncoderState {
 pub struct EncoderIndev {
     ptr: *mut lv_indev_t,
     /// The state this device reads from — kept so [`read`](Self::read) can
-    /// drain the turn accumulator. `'static`, so it does not constrain the
-    /// device.
+    /// drain its queue. `'static`, so it does not constrain the device.
     state: &'static EncoderState,
     _not_send: PhantomData<*const ()>,
 }
@@ -823,17 +819,17 @@ impl EncoderIndev {
         self
     }
 
-    /// Process pending input now, draining the turn accumulator. Call from your
+    /// Process pending input now, draining the queue in order. Call from your
     /// render loop when your input signal fires — essential in EVENT mode (where
     /// LVGL never reads on its own), harmless in TIMER mode.
     ///
-    /// The loop is bounded so it can never spin: the accumulator is delivered in
-    /// at most `i16`-sized chunks, and one read suffices for any realistic
-    /// (single-detent) burst.
+    /// The loop is bounded so it can never spin: at most two reads per queued
+    /// event (a click's press and release), and the callback's
+    /// `continue_reading` usually drains the whole burst in the first.
     pub fn read(&self) -> &Self {
         // At most two reads (PRESSED + RELEASED) per queued click, plus a margin
         // for the turn remainder and long-press reads. Bounded so it can't spin.
-        let mut budget = 2 * ENCODER_CLICK_CAP + 2;
+        let mut budget = 2 * ENCODER_QUEUE_CAP + 2;
         loop {
             // SAFETY: self.ptr is a live ENCODER indev created in create().
             // lv_indev_read invokes our read_cb and processes one input state.
@@ -857,15 +853,39 @@ impl Drop for EncoderIndev {
     }
 }
 
+/// LVGL's encoder long-press action, performed directly on the bound group,
+/// since the button driver already classified the press and there is no held
+/// edge for LVGL to time: toggle edit mode for an editable/scrollable focus in
+/// a multi-object group (mirrors `indev_encoder_proc`, `lv_indev.c`).
+///
+/// # Safety
+/// `indev` must be a live encoder device; call only on the LVGL task.
+unsafe fn long_press_action(indev: *mut lv_indev_t) {
+    // SAFETY: per the contract. All calls are LVGL group/object queries that only
+    // read, except lv_group_set_editing, which LVGL itself calls from this same
+    // read path.
+    unsafe {
+        let g = lv_indev_get_group(indev);
+        if g.is_null() {
+            return;
+        }
+        let focused = lv_group_get_focused(g);
+        if !focused.is_null()
+            && (lv_obj_is_editable(focused) || lv_obj_has_flag(focused, lv_obj_flag_t_LV_OBJ_FLAG_SCROLLABLE))
+            // "Don't leave edit mode if there is only one object" — LVGL.
+            && lv_group_get_obj_count(g) > 1
+        {
+            lv_group_set_editing(g, !lv_group_get_editing(g));
+        }
+    }
+}
+
 /// LVGL read callback for an [`EncoderIndev`].
 ///
-/// Populates `lv_indev_data_t { enc_diff, state }` from the [`EncoderState`]:
-/// the accumulated turn delta (drained, `i16`-clamped) as `enc_diff`, and the
-/// one-shot click state machine as `state` — a queued click reports PRESSED,
-/// arming its RELEASED for the next read (a short click). A pending long press
-/// is applied first, toggling edit mode on the bound group directly. Sets
-/// `continue_reading` while more turn remainder or clicks remain. Invoked by
-/// LVGL on its own task.
+/// Delivers ONE queued event per read, in arrival order: a turn as `enc_diff`
+/// (released), a click as PRESSED with its RELEASED on the next read, a long
+/// press as the group's edit toggle. Sets `continue_reading` while events
+/// remain, so one `lv_indev_read` drains a burst. Invoked on the LVGL task.
 unsafe extern "C" fn encoder_read_cb(indev: *mut lv_indev_t, data: *mut lv_indev_data_t) {
     if indev.is_null() || data.is_null() {
         return;
@@ -877,60 +897,42 @@ unsafe extern "C" fn encoder_read_cb(indev: *mut lv_indev_t, data: *mut lv_indev
     if state.is_null() {
         return;
     }
-    // SAFETY: state points to a live `'static` EncoderState (see above). All its
-    // fields are atomics, so shared access from this C callback is sound.
+    // SAFETY: state points to a live `'static` EncoderState (see above). Its
+    // fields are atomics or behind a critical-section mutex, so shared access
+    // from this C callback is sound.
     let st = unsafe { &*state };
 
-    // A decoded long press: perform LVGL's encoder long-press action directly on
-    // the bound group, since the button driver already classified it and we have
-    // no held edge for LVGL to time. This mirrors indev_encoder_proc's long-press
-    // handling (lv_indev.c): toggle edit mode for an editable/scrollable focus in
-    // a multi-object group.
-    if st.take_long_press() {
-        // SAFETY: indev is a live encoder device; lv_indev_get_group returns its
-        // bound group or NULL. All calls below are LVGL group/object queries that
-        // only read, except lv_group_set_editing, which LVGL itself calls from
-        // this same read path (indev_encoder_proc). We run on the LVGL task.
-        unsafe {
-            let g = lv_indev_get_group(indev);
-            if !g.is_null() {
-                let focused = lv_group_get_focused(g);
-                if !focused.is_null()
-                    && (lv_obj_is_editable(focused)
-                        || lv_obj_has_flag(focused, lv_obj_flag_t_LV_OBJ_FLAG_SCROLLABLE))
-                    // "Don't leave edit mode if there is only one object" — LVGL.
-                    && lv_group_get_obj_count(g) > 1
-                {
-                    let editing = lv_group_get_editing(g);
-                    lv_group_set_editing(g, !editing);
-                }
-            }
-        }
-    }
-
-    // Turn delta rides on every read, independent of the button.
-    let (diff, more) = st.drain_turn();
-
-    // Button one-shot: finish a click's release, else start the next click,
-    // else report idle (released). Only one phase per read.
-    let (button_state, click_more) = if st.release_pending.swap(false, Ordering::AcqRel) {
-        // Finish a click just reported PRESSED.
-        (lv_indev_state_t_LV_INDEV_STATE_RELEASED, st.clicks.load(Ordering::Acquire) != 0)
-    } else if st.take_click() {
-        // Start the next queued click; come back next read to release it.
-        st.release_pending.store(true, Ordering::Release);
-        (lv_indev_state_t_LV_INDEV_STATE_PRESSED, true)
+    // A click just reported PRESSED is released first, alone, so LVGL sees a
+    // short click and nothing queued behind it rides on the pressed read.
+    let (diff, button_state) = if st.release_pending.swap(false, Ordering::AcqRel) {
+        (0, lv_indev_state_t_LV_INDEV_STATE_RELEASED)
     } else {
-        (lv_indev_state_t_LV_INDEV_STATE_RELEASED, false)
+        match st.pop() {
+            Some(EncoderEvent::Turn(n)) => (n as i16, lv_indev_state_t_LV_INDEV_STATE_RELEASED),
+            Some(EncoderEvent::Click) => {
+                st.release_pending.store(true, Ordering::Release);
+                (0, lv_indev_state_t_LV_INDEV_STATE_PRESSED)
+            }
+            Some(EncoderEvent::LongPress) => {
+                // SAFETY: indev is live; see `long_press_action`.
+                unsafe { long_press_action(indev) };
+                (0, lv_indev_state_t_LV_INDEV_STATE_RELEASED)
+            }
+            None => (0, lv_indev_state_t_LV_INDEV_STATE_RELEASED),
+        }
     };
+    let dropped = st.dropped.swap(0, Ordering::Relaxed);
+    if dropped != 0 {
+        warn!("encoder: {} input events dropped, queue full", dropped);
+    }
 
     // SAFETY: data is a valid lv_indev_data_t LVGL gave us to populate.
     unsafe {
         (*data).enc_diff = diff;
         (*data).state = button_state;
-        // Revisit within this read while a turn remainder (an >i16 burst) or
-        // any click phase is still outstanding.
-        (*data).continue_reading = more || click_more;
+        // Revisit within this read while anything is still queued, one event
+        // per pass, so a burst is delivered whole and in order.
+        (*data).continue_reading = st.has_pending();
     }
 }
 
@@ -1204,5 +1206,46 @@ unsafe extern "C" fn pointer_closure_read_cb(indev: *mut lv_indev_t, data: *mut 
             }
         }
         (*data).continue_reading = false;
+    }
+}
+
+#[cfg(test)]
+mod encoder_queue_tests {
+    use super::*;
+
+    #[test]
+    fn consecutive_turns_merge_and_order_is_kept() {
+        let st = EncoderState::new();
+        st.turn(1);
+        st.turn(2);
+        st.click();
+        st.turn(-1);
+        st.long_press();
+        assert_eq!(st.pop(), Some(EncoderEvent::Turn(3)));
+        assert_eq!(st.pop(), Some(EncoderEvent::Click));
+        assert_eq!(st.pop(), Some(EncoderEvent::Turn(-1)));
+        assert_eq!(st.pop(), Some(EncoderEvent::LongPress));
+        assert_eq!(st.pop(), None);
+    }
+
+    #[test]
+    fn an_oversized_turn_is_delivered_in_i16_parts() {
+        let st = EncoderState::new();
+        st.turn(i16::MAX as i32 + 5);
+        assert_eq!(st.pop(), Some(EncoderEvent::Turn(i16::MAX as i32)));
+        assert_eq!(st.pop(), Some(EncoderEvent::Turn(5)));
+        assert_eq!(st.pop(), None);
+    }
+
+    #[test]
+    fn a_full_queue_counts_what_it_refuses() {
+        let st = EncoderState::new();
+        for _ in 0..ENCODER_QUEUE_CAP + 3 {
+            st.click();
+        }
+        assert_eq!(st.dropped.load(Ordering::Relaxed), 3);
+        // The back is a click, so a turn cannot merge and is refused too.
+        st.turn(1);
+        assert_eq!(st.dropped.load(Ordering::Relaxed), 4);
     }
 }

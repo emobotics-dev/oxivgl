@@ -245,6 +245,10 @@ Two limitations of this setup, stated so results are not over-read:
 * `display::set_refresh_period(ms)` retunes LVGL's redraw timer at runtime,
   rather than through the application-wide `lv_conf.h`. The stock 32 ms caps the
   display at 31 fps before any drawing cost is counted.
+* `view::run_app_nav_encoder_fixed` replaces both cadences with one absolute
+  beat: poll the views, draw, sleep to the next beat. The other loops schedule
+  `now + period` after the draw, so their real period is the target plus the
+  draw time; the beat does not drift and never queues frames.
 * `view::RenderConfig` sets the loop cadence, and `view::Ui` separates display
   setup (`init`) from the blocking step (`refresh`) and the async event loop
   (`run_events`/`run_events_nav`) — which is what lets an application put the

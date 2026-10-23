@@ -26,6 +26,8 @@ static ENC_FOCUS: EncoderState = EncoderState::new();
 static ENC_MULTI: EncoderState = EncoderState::new();
 static ENC_EDIT: EncoderState = EncoderState::new();
 static ENC_PENDING: EncoderState = EncoderState::new();
+static ENC_TURN_CLICK: EncoderState = EncoderState::new();
+static ENC_CLICK_TURN: EncoderState = EncoderState::new();
 
 /// Find the registered ENCODER indev whose user data points at `state`.
 fn find_encoder(state: &EncoderState) -> Option<*mut oxivgl_sys::lv_indev_t> {
@@ -203,6 +205,61 @@ fn encoder_has_pending_tracks_all_three_channels() {
     assert!(ENC_PENDING.has_pending(), "long press is pending");
     enc.read();
     assert!(!ENC_PENDING.has_pending(), "long press consumed");
+
+    drop(enc);
+}
+
+/// Turns queued ahead of a click, all before one read: LVGL drops `enc_diff` on
+/// a PRESSED read, so a click that rode along with the turns ate them and
+/// clicked the OLD focus (a `+ + + OK` burst entered the wrong setup row).
+#[test]
+fn encoder_turns_then_click_in_one_read_keep_both_in_order() {
+    let screen = fresh_screen();
+    let group = Group::new().unwrap();
+    let items: Vec<_> = (0..3).map(|_| Slider::new(&screen).unwrap()).collect();
+    for it in &items {
+        group.add_obj(it);
+    }
+    let enc = EncoderIndev::new_event(&ENC_TURN_CLICK).unwrap();
+    enc.set_group(&group);
+    pump();
+    let indev = find_encoder(&ENC_TURN_CLICK).expect("encoder present");
+
+    ENC_TURN_CLICK.turn(1);
+    ENC_TURN_CLICK.turn(1);
+    ENC_TURN_CLICK.click();
+    enc.read();
+    pump();
+    assert!(items[2].has_state(ObjState::FOCUSED), "both turns moved focus first");
+    assert!(editing(indev), "then the click entered edit on the NEW focus");
+    assert!(!ENC_TURN_CLICK.has_pending(), "one read drained the burst");
+
+    drop(enc);
+}
+
+/// The reverse order must hold too: a click then a turn edits the clicked
+/// widget, it does not move focus first and click the next one.
+#[test]
+fn encoder_click_then_turn_in_one_read_edits_the_clicked_widget() {
+    let screen = fresh_screen();
+    let group = Group::new().unwrap();
+    let a = Slider::new(&screen).unwrap();
+    let b = Slider::new(&screen).unwrap();
+    a.set_range(0, 100).set_value(50);
+    group.add_obj(&a);
+    group.add_obj(&b);
+    let enc = EncoderIndev::new_event(&ENC_CLICK_TURN).unwrap();
+    enc.set_group(&group);
+    pump();
+    let indev = find_encoder(&ENC_CLICK_TURN).expect("encoder present");
+
+    ENC_CLICK_TURN.click();
+    ENC_CLICK_TURN.turn(1);
+    enc.read();
+    pump();
+    assert!(editing(indev), "click entered edit");
+    assert!(a.has_state(ObjState::FOCUSED), "focus stayed on the clicked slider");
+    assert!(a.get_value() > 50, "the turn then changed its value");
 
     drop(enc);
 }
