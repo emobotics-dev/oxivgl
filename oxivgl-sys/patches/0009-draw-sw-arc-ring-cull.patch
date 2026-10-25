@@ -1,0 +1,51 @@
+draw_sw_arc: skip an area in the ring's hole or beyond its circle
+
+The arc renderer built an angle mask and two radius masks for every pixel of
+the dirty area that met the arc's bounding box, then blended nothing where the
+area missed the ring. A gauge with its value printed inside paid that, twice
+(track and indicator), on every change of the number. An area wholly inside
+the inner circle or wholly outside the outer one now returns before any mask.
+
+--- a/src/draw/sw/lv_draw_sw_arc.c
++++ b/src/draw/sw/lv_draw_sw_arc.c
+@@ -27,6 +27,7 @@
+ static void add_circle(const lv_opa_t * circle_mask, const lv_area_t * blend_area, const lv_area_t * circle_area,
+                        lv_opa_t * mask_buf,  int32_t width);
+ static void get_rounded_area(int16_t angle, int32_t radius, uint8_t thickness, lv_area_t * res_area);
++static bool ring_misses_area(const lv_area_t * area, const lv_point_t * center, int32_t r_in, int32_t r_out);
+ 
+ /*********************
+  *      DEFINES
+@@ -68,6 +69,9 @@
+     lv_area_t clipped_area;
+     if(!lv_area_intersect(&clipped_area, &area_out, &t->clip_area)) return;
+ 
++    /*An area in the ring's hole or beyond its circle has nothing to draw: skip the masks*/
++    if(ring_misses_area(&clipped_area, &dsc->center, dsc->radius - width, dsc->radius)) return;
++
+     /*Draw a full ring*/
+     if(dsc->img_src == NULL &&
+        (dsc->start_angle + 360 == dsc->end_angle || dsc->start_angle == dsc->end_angle + 360)) {
+@@ -253,6 +257,22 @@
+  *   STATIC FUNCTIONS
+  **********************/
+ 
++/**
++ * True when `area` lies wholly inside the circle of `r_in` or wholly outside
++ * the circle of `r_out`, both around `center`. One pixel of margin either way
++ * keeps the anti-aliased edges.
++ */
++static bool ring_misses_area(const lv_area_t * area, const lv_point_t * center, int32_t r_in, int32_t r_out)
++{
++    const int32_t far_x = LV_MAX(LV_ABS(area->x1 - center->x), LV_ABS(area->x2 - center->x));
++    const int32_t far_y = LV_MAX(LV_ABS(area->y1 - center->y), LV_ABS(area->y2 - center->y));
++    if(r_in > 1 && far_x * far_x + far_y * far_y < (r_in - 1) * (r_in - 1)) return true;
++
++    const int32_t near_x = center->x < area->x1 ? area->x1 - center->x : center->x > area->x2 ? center->x - area->x2 : 0;
++    const int32_t near_y = center->y < area->y1 ? area->y1 - center->y : center->y > area->y2 ? center->y - area->y2 : 0;
++    return near_x * near_x + near_y * near_y > (r_out + 1) * (r_out + 1);
++}
++
+ static void add_circle(const lv_opa_t * circle_mask, const lv_area_t * blend_area, const lv_area_t * circle_area,
+                        lv_opa_t * mask_buf,  int32_t width)
+ {
