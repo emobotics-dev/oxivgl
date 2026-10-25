@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   box, and repainted that margin on every text change: a 28 px value redrew
   110 x 42 px for a 96 x 28 px box. Built-in fonts are now scanned once per
   style refresh; an upright face reserves what its glyphs use, usually nothing.
+- **LVGL patch 0009: the software arc skips an area in its ring's hole or
+  beyond its circle.** Three masks per pixel were built for any dirty area that
+  met the arc's bounding box, so a number printed inside a gauge paid for the
+  arc twice (track and indicator) on every change. On an ESP32 meter page,
+  0008 + 0009 cut repainted pixels 39 % and render load 25 %.
 - **LVGL patch 0007: `lv_draw_line` creates no task for a line outside the
   clip area.** Every line used to be built, evaluated and dispatched as a draw
   task, then clipped to nothing by the renderer. A widget that draws many lines
