@@ -1,0 +1,78 @@
+label: size the extra draw area from the font's real overhang
+
+A label reserved line_height / 4 on every side for glyphs that reach out of
+its box (italics), and every text change repaints that margin too: a 28 px
+value redrew 110 x 42 px for a 96 x 28 px box. For the built-in font format the
+overhang is now read off the glyph table once per style refresh, so an upright
+face reserves only what its glyphs use, usually nothing. Other font engines
+keep the old margin.
+
+--- a/src/widgets/label/lv_label.c
++++ b/src/widgets/label/lv_label.c
+@@ -26,6 +26,7 @@
+ #include "../../stdlib/lv_string.h"
+ #include "../../core/lv_observer_private.h"
+ #include "../../others/translation/lv_translation.h"
++#include "../../font/fmt_txt/lv_font_fmt_txt.h"
+ 
+ /*********************
+  *      DEFINES
+@@ -47,6 +48,7 @@
+ static void lv_label_constructor(const lv_obj_class_t * class_p, lv_obj_t * obj);
+ static void lv_label_destructor(const lv_obj_class_t * class_p, lv_obj_t * obj);
+ static void lv_label_event(const lv_obj_class_t * class_p, lv_event_t * e);
++static int32_t font_overhang(const lv_font_t * font);
+ static void draw_main(lv_event_t * e);
+ 
+ static void set_text_internal(lv_obj_t * obj, const char * text);
+@@ -798,12 +800,9 @@
+     }
+     else if(code == LV_EVENT_REFR_EXT_DRAW_SIZE) {
+         /* Italic or other non-typical letters can be drawn of out of the object.
+-         * It happens if box_w + ofs_x > adw_w in the glyph.
+-         * To avoid this add some extra draw area.
+-         * font_h / 4 is an empirical value. */
++         * It happens if box_w + ofs_x > adw_w in the glyph.*/
+         const lv_font_t * font = lv_obj_get_style_text_font(obj, LV_PART_MAIN);
+-        const int32_t font_h = lv_font_get_line_height(font);
+-        lv_event_set_ext_draw_size(e, font_h / 4);
++        lv_event_set_ext_draw_size(e, font_overhang(font));
+     }
+     else if(code == LV_EVENT_GET_SELF_SIZE) {
+         lv_label_t * label = (lv_label_t *)obj;
+@@ -1489,3 +1488,35 @@
+ 
+ #endif
+ #endif /*LV_USE_LABEL*/
++
++/**
++ * How far any glyph of `font` reaches out of its line box: past its advance
++ * width, or above or below the line height. Exact for the built-in format
++ * (scanned once per style refresh, never per text change); other font engines
++ * keep the empirical `line_height / 4`.
++ */
++static int32_t font_overhang(const lv_font_t * font)
++{
++    const int32_t line_h = lv_font_get_line_height(font);
++    const int32_t above = line_h - font->base_line;
++    int32_t over = 0;
++    for(const lv_font_t * f = font; f != NULL; f = f->fallback) {
++        if(f->get_glyph_dsc != lv_font_get_glyph_dsc_fmt_txt) return LV_MAX(over, line_h / 4);
++        const lv_font_fmt_txt_dsc_t * dsc = f->dsc;
++        for(uint32_t c = 0; c < dsc->cmap_num; c++) {
++            const lv_font_fmt_txt_cmap_t * cmap = &dsc->cmaps[c];
++            const uint16_t * list = cmap->unicode_list;
++            const uint32_t n = list ? cmap->list_length : cmap->range_length;
++            for(uint32_t i = 0; i < n; i++) {
++                const uint32_t letter = cmap->range_start + (list ? list[i] : i);
++                lv_font_glyph_dsc_t g;
++                if(!f->get_glyph_dsc(f, &g, letter, 0)) continue;
++                over = LV_MAX(over, -g.ofs_x);
++                over = LV_MAX(over, g.ofs_x + g.box_w - g.adv_w);
++                over = LV_MAX(over, g.box_h + g.ofs_y - above);
++                over = LV_MAX(over, -g.ofs_y - font->base_line);
++            }
++        }
++    }
++    return over;
++}
