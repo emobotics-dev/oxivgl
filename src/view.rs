@@ -590,8 +590,12 @@ impl Ui {
 
     /// Combined [`Navigator`](crate::navigator::Navigator) loop — [`run`](Self::run)
     /// with push/pop/replace/modal transitions. Never returns.
-    pub async fn run_nav(self, initial: impl View, cfg: RenderConfig) -> ! {
-        run_app_nav_inner(&self, cfg, initial, None, None, false, true, None, no_wake).await
+    pub fn run_nav(self, initial: impl View, cfg: RenderConfig) -> impl Future<Output = Never> {
+        let initial = boxed_root(initial);
+        async move {
+            run_app_nav_inner(&self, cfg, initial, None, None, false, true, None, no_wake).await
+    
+        }
     }
 
     /// Split loop: [`bind`](Self::bind), then poll `view` and sleep. Never
@@ -626,8 +630,12 @@ impl Ui {
     /// Split [`Navigator`](crate::navigator::Navigator) loop — [`run_events`](Self::run_events)
     /// with push/pop/replace/modal transitions. Never returns and never draws;
     /// pair it with an idle-hook [`refresh`](Self::refresh).
-    pub async fn run_events_nav(&'static self, initial: impl View, cfg: RenderConfig) -> ! {
-        run_app_nav_inner(self, cfg, initial, None, None, false, false, None, no_wake).await
+    pub fn run_events_nav(&'static self, initial: impl View, cfg: RenderConfig) -> impl Future<Output = Never> {
+        let initial = boxed_root(initial);
+        async move {
+            run_app_nav_inner(self, cfg, initial, None, None, false, false, None, no_wake).await
+    
+        }
     }
 
     /// [`run_events_nav`](Self::run_events_nav) with an **encoder** input
@@ -638,24 +646,28 @@ impl Ui {
     /// turn/click reaches LVGL as soon as the render thread is scheduled — no
     /// read-timer latency. `encoder` must be `'static`. Never returns and never
     /// draws; pair it with an idle-hook [`refresh`](Self::refresh).
-    pub async fn run_events_nav_encoder(
+    pub fn run_events_nav_encoder(
         &'static self,
         initial: impl View,
         encoder: &'static crate::indev::EncoderState,
         cfg: RenderConfig,
-    ) -> ! {
-        run_app_nav_inner(
-            self,
-            cfg,
-            initial,
-            None,
-            Some(encoder),
-            true,
-            false,
-            None,
-            || encoder.wait(),
-        )
-        .await
+    ) -> impl Future<Output = Never> {
+        let initial = boxed_root(initial);
+        async move {
+            run_app_nav_inner(
+                self,
+                cfg,
+                initial,
+                None,
+                Some(encoder),
+                true,
+                false,
+                None,
+                || encoder.wait(),
+            )
+            .await
+    
+        }
     }
 
     /// [`bind`](Self::bind), reporting failure as a `bool` and disarming
@@ -870,25 +882,28 @@ pub async fn run_app<V: View, const BYTES: usize>(
 ///
 /// Combined loop, like [`run_app`] — see there for when to use [`Ui::run_events_nav`]
 /// instead.
-pub async fn run_app_nav<const BYTES: usize>(
+pub fn run_app_nav<const BYTES: usize>(
     w: i32,
     h: i32,
     bufs: &'static mut LvglBuffers<BYTES>,
     initial: impl View,
-) -> ! {
-    let ui = Ui::init(w, h, Buffers::partial(bufs));
-    run_app_nav_inner(
-        &ui,
-        RenderConfig::default(),
-        initial,
-        None,
-        None,
-        false,
-        true,
-        None,
-        no_wake,
-    )
-    .await
+) -> impl Future<Output = Never> {
+    let initial = boxed_root(initial);
+    async move {
+        let ui = Ui::init(w, h, Buffers::partial(bufs));
+        run_app_nav_inner(
+            &ui,
+            RenderConfig::default(),
+            initial,
+            None,
+            None,
+            false,
+            true,
+            None,
+            no_wake,
+        )
+        .await
+    }
 }
 
 /// Like [`run_app_nav`], but also registers a **TIMER-mode** keypad input
@@ -910,26 +925,29 @@ pub async fn run_app_nav<const BYTES: usize>(
 ///
 /// Combined loop, like [`run_app`] — see there for when to use [`Ui::run_events_nav`]
 /// instead.
-pub async fn run_app_nav_keypad<const BYTES: usize>(
+pub fn run_app_nav_keypad<const BYTES: usize>(
     w: i32,
     h: i32,
     bufs: &'static mut LvglBuffers<BYTES>,
     initial: impl View,
     keypad: &'static crate::indev::KeypadState,
-) -> ! {
-    let ui = Ui::init(w, h, Buffers::partial(bufs));
-    run_app_nav_inner(
-        &ui,
-        RenderConfig::default(),
-        initial,
-        Some(keypad),
-        None,
-        false,
-        true,
-        None,
-        no_wake,
-    )
-    .await
+) -> impl Future<Output = Never> {
+    let initial = boxed_root(initial);
+    async move {
+        let ui = Ui::init(w, h, Buffers::partial(bufs));
+        run_app_nav_inner(
+            &ui,
+            RenderConfig::default(),
+            initial,
+            Some(keypad),
+            None,
+            false,
+            true,
+            None,
+            no_wake,
+        )
+        .await
+    }
 }
 
 /// Like [`run_app_nav_keypad`], but **event-driven and poll-free**.
@@ -945,30 +963,33 @@ pub async fn run_app_nav_keypad<const BYTES: usize>(
 ///
 /// Combined loop, like [`run_app`] — see there for when to use [`Ui::run_events_nav`]
 /// instead.
-pub async fn run_app_nav_keypad_events<const BYTES: usize, Fut>(
+pub fn run_app_nav_keypad_events<const BYTES: usize, Fut>(
     w: i32,
     h: i32,
     bufs: &'static mut LvglBuffers<BYTES>,
     initial: impl View,
     keypad: &'static crate::indev::KeypadState,
     wake: impl Fn() -> Fut,
-) -> !
+) -> impl Future<Output = Never>
 where
     Fut: Future<Output = ()>,
 {
-    let ui = Ui::init(w, h, Buffers::partial(bufs));
-    run_app_nav_inner(
-        &ui,
-        RenderConfig::default(),
-        initial,
-        Some(keypad),
-        None,
-        true,
-        true,
-        None,
-        wake,
-    )
-    .await
+    let initial = boxed_root(initial);
+    async move {
+        let ui = Ui::init(w, h, Buffers::partial(bufs));
+        run_app_nav_inner(
+            &ui,
+            RenderConfig::default(),
+            initial,
+            Some(keypad),
+            None,
+            true,
+            true,
+            None,
+            wake,
+        )
+        .await
+    }
 }
 
 /// Like [`run_app_nav`], but also registers an encoder input device driven by
@@ -993,26 +1014,29 @@ where
 ///
 /// Combined loop, like [`run_app`] — see there for when to use
 /// [`Ui::run_events_nav_encoder`] instead.
-pub async fn run_app_nav_encoder<const BYTES: usize>(
+pub fn run_app_nav_encoder<const BYTES: usize>(
     w: i32,
     h: i32,
     bufs: &'static mut LvglBuffers<BYTES>,
     initial: impl View,
     encoder: &'static crate::indev::EncoderState,
-) -> ! {
-    let ui = Ui::init(w, h, Buffers::partial(bufs));
-    run_app_nav_inner(
-        &ui,
-        RenderConfig::default(),
-        initial,
-        None,
-        Some(encoder),
-        true,
-        true,
-        None,
-        || encoder.wait(),
-    )
-    .await
+) -> impl Future<Output = Never> {
+    let initial = boxed_root(initial);
+    async move {
+        let ui = Ui::init(w, h, Buffers::partial(bufs));
+        run_app_nav_inner(
+            &ui,
+            RenderConfig::default(),
+            initial,
+            None,
+            Some(encoder),
+            true,
+            true,
+            None,
+            || encoder.wait(),
+        )
+        .await
+    }
 }
 
 /// [`run_app_nav_encoder`] at a fixed frame rate: every `period_ms` the views
@@ -1022,27 +1046,49 @@ pub async fn run_app_nav_encoder<const BYTES: usize>(
 /// frame that overruns its beat costs one late frame, never a queue of them.
 /// Input is read as it arrives and drawn on the next beat. LVGL's timers run
 /// only on the beat, so animations advance once per frame.
-pub async fn run_app_nav_encoder_fixed<const BYTES: usize>(
+pub fn run_app_nav_encoder_fixed<const BYTES: usize>(
     w: i32,
     h: i32,
     bufs: &'static mut LvglBuffers<BYTES>,
     initial: impl View,
     encoder: &'static crate::indev::EncoderState,
     period_ms: u32,
-) -> ! {
-    let ui = Ui::init(w, h, Buffers::partial(bufs));
-    run_app_nav_inner(
-        &ui,
-        RenderConfig::default(),
-        initial,
-        None,
-        Some(encoder),
-        true,
-        true,
-        Some(embassy_time::Duration::from_millis(u64::from(period_ms.max(1)))),
-        || encoder.wait(),
-    )
-    .await
+) -> impl Future<Output = Never> {
+    let initial = boxed_root(initial);
+    async move {
+        let ui = Ui::init(w, h, Buffers::partial(bufs));
+        run_app_nav_inner(
+            &ui,
+            RenderConfig::default(),
+            initial,
+            None,
+            Some(encoder),
+            true,
+            true,
+            Some(embassy_time::Duration::from_millis(u64::from(period_ms.max(1)))),
+            || encoder.wait(),
+        )
+        .await
+    }
+}
+
+/// `!`, named on stable Rust: the output of the navigator loops, which never
+/// return. Awaiting one yields `!` itself.
+pub type Never = <fn() -> ! as never::FnOutput>::Output;
+
+mod never {
+    pub trait FnOutput {
+        type Output;
+    }
+    impl<T> FnOutput for fn() -> T {
+        type Output = T;
+    }
+}
+
+/// The root view, boxed where the caller hands it over: the navigator boxes
+/// it anyway, and the loop's future then holds a pointer, not the view.
+fn boxed_root(view: impl View) -> Box<dyn AnyView> {
+    Box::new(view)
 }
 
 /// No-wake closure for the timer-only loops: a future that never resolves, so
@@ -1066,7 +1112,7 @@ fn no_wake() -> core::future::Pending<()> {
 async fn run_app_nav_inner<Fut>(
     ui: &Ui,
     cfg: RenderConfig,
-    initial: impl View,
+    initial: Box<dyn AnyView>,
     keypad: Option<&'static crate::indev::KeypadState>,
     encoder: Option<&'static crate::indev::EncoderState>,
     event_mode: bool,
@@ -1116,7 +1162,7 @@ where
     });
 
     let mut nav = crate::navigator::Navigator::new();
-    nav.push_root(initial);
+    nav.push_root_boxed(initial);
 
     let update_period = embassy_time::Duration::from_millis(cfg.update_period_ms);
     let mut next_update = embassy_time::Instant::now();
@@ -1494,5 +1540,30 @@ mod tests {
         // ...and the poll after the new deadline does fire.
         poll_update(&mut view, late + period, period, &mut next);
         assert_eq!(view.updates, 2);
+    }
+
+    /// A 4 KiB root view, never polled: only its constructor is exercised.
+    struct LargeView {
+        _payload: [u8; 4096],
+    }
+
+    impl View for LargeView {
+        fn create(&mut self, _container: &Obj<'static>) -> Result<(), WidgetError> {
+            Ok(())
+        }
+    }
+
+    /// The nav loops box the root view at the call, so their futures hold a
+    /// pointer: a by-value view sat in them once per async layer.
+    #[test]
+    fn nav_loop_futures_do_not_hold_the_root_view() {
+        static ENCODER: crate::indev::EncoderState = crate::indev::EncoderState::new();
+        let bufs = Box::leak(Box::new(LvglBuffers::<64>::new()));
+        let nav = run_app_nav_encoder_fixed(1, 1, bufs, LargeView { _payload: [0; 4096] }, &ENCODER, 100);
+        assert!(
+            core::mem::size_of_val(&nav) < 1024,
+            "nav future is {} B for a 4096 B root view",
+            core::mem::size_of_val(&nav)
+        );
     }
 }
