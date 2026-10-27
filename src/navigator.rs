@@ -141,8 +141,11 @@ impl Navigator {
     /// toast surface re-parenting (`reattach_toast`)
     /// work uniformly. Its widgets are created immediately.
     pub fn push_root(&mut self, view: impl View) {
-        let mut boxed: Box<dyn AnyView> = Box::new(view);
+        self.push_root_boxed(Box::new(view));
+    }
 
+    /// [`push_root`](Self::push_root) for a view boxed by the caller.
+    pub(crate) fn push_root_boxed(&mut self, mut boxed: Box<dyn AnyView>) {
         // Create and load a real screen for the root (NOT the default active
         // screen) so the root owns a screen like every other view.
         let new_screen = Screen::create();

@@ -41,6 +41,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The navigator loops no longer carry the root view in their futures.**
+  `run_app_nav*` and `Ui::run_nav`/`run_events_nav*` took `initial` by value
+  as `async fn` parameters, so the view sat in the future of every async layer
+  until the loop boxed it: three copies for `run_app_nav_encoder_fixed`. On
+  ESP32 a task's future lives in `.bss`, and fire27's `.bss` is its main stack,
+  so a 2 KB root view cost 6 KB of it. They now box the view when called and
+  return `impl Future<Output = Never>` (`view::Never` is `!`), so the future
+  holds a pointer. Callers that `.await` or `join` them are unaffected.
+
 - **An encoder burst no longer loses turns or reorders them against clicks.**
   Turns and clicks were separate counters, and a read that reported a click
   PRESSED carried every pending turn, which LVGL discards on a pressed read:
