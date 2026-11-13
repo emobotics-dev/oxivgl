@@ -22,7 +22,7 @@
 
 use core::{
     ffi::{c_char, c_int},
-    ptr, usize,
+    ptr,
 };
 type size_t = usize;
 
