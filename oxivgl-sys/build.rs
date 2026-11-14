@@ -624,6 +624,12 @@ fn main() {
     // newer rustc warns (unnecessary_transmutes). Patch to use direct casts.
     fix_bindgen_transmutes(&bindings_path);
 
+    // Before anything reads the bindings: functions returning a struct of at
+    // most 4 bytes are declared the way the C compiler returns it.
+    if let Some(e) = &esp {
+        fix_small_aggregate_returns(&bindings_path, e, &cc_args, &shims_dir.join("lvgl_sys.h"), &out_path);
+    }
+
     // Surface which built-in fonts actually made it into the bindings so
     // `oxivgl` can gate its font consts and avoid forcing every face on.
     emit_font_flags(&bindings_path);
@@ -799,6 +805,324 @@ fn fix_bindgen_transmutes(path: &Path) {
     }
 
     std::fs::write(path, result).unwrap();
+}
+
+// ── Small aggregate returns across the Rust/C boundary ─────────────────────
+//
+// esp-clang (22.1.4, and upstream LLVM's Xtensa target alike) returns a struct
+// of at most 4 bytes through a hidden pointer (`sret`, in the first argument
+// register), while rustc and GCC return it in a register. Bindings declared the
+// plain way then disagree with the C they call, silently: `lv_color_hex` stored
+// its result through its own argument and faulted. clang reads no option for
+// this, so the bindings follow what the compiler that built the C does.
+//
+// The answer comes from that compiler, not from a list: a probe compiled with
+// the same clang and flags as LVGL says how such a struct comes back, and every
+// bound function returning an aggregate of at most 4 bytes is declared in that
+// form, behind a safe wrapper of its original name and signature. A clang that
+// returns in registers (RISC-V; a fixed Xtensa) needs nothing and gets nothing.
+
+/// How the C compiler returns a struct of at most 4 bytes.
+#[derive(Debug, PartialEq)]
+enum SmallReturn {
+    /// In a register, as rustc expects: the plain declaration is right.
+    Registers,
+    /// Through a hidden pointer passed as the first argument.
+    Sret,
+}
+
+/// Xtensa and RISC-V ESP both pass the first six argument words in registers.
+const ARG_REGISTER_WORDS: usize = 6;
+
+/// Compiles `src` with the LVGL compiler and flags, as LLVM IR.
+fn compile_ir(e: &EspC, cc_args: &[&str], src: &str, out: &Path, name: &str) -> String {
+    let c = out.join(format!("{name}.c"));
+    let ll = out.join(format!("{name}.ll"));
+    fs::write(&c, src).unwrap();
+    // cc_args names bindgen's target triple; the C is compiled for EspC's.
+    let mut args: Vec<&str> = Vec::new();
+    let mut it = cc_args.iter();
+    while let Some(a) = it.next() {
+        if *a == "-target" {
+            it.next();
+        } else {
+            args.push(a);
+        }
+    }
+    let target = format!("--target={}", e.target);
+    let status = std::process::Command::new(&e.cc)
+        .arg(&target)
+        .args(&args)
+        .args(["-S", "-emit-llvm", "-O0", "-o"])
+        .arg(&ll)
+        .arg(&c)
+        .status()
+        .unwrap_or_else(|err| panic!("cannot run {}: {err}", e.cc.display()));
+    assert!(status.success(), "{} failed on {}", e.cc.display(), c.display());
+    fs::read_to_string(&ll).unwrap()
+}
+
+fn probe_small_return(e: &EspC, cc_args: &[&str], out: &Path) -> SmallReturn {
+    let ir = compile_ir(
+        e,
+        cc_args,
+        "struct oxivgl_s3 { unsigned char a, b, c; };\n\
+         struct oxivgl_s4 { unsigned char a, b, c, d; };\n\
+         struct oxivgl_s3 oxivgl_probe3(unsigned v) { struct oxivgl_s3 r = { v, v >> 8, v >> 16 }; return r; }\n\
+         struct oxivgl_s4 oxivgl_probe4(unsigned v) { struct oxivgl_s4 r = { v, v >> 8, v >> 16, v >> 24 }; return r; }\n",
+        out,
+        "oxivgl_small_return_probe",
+    );
+    let classify = |f: &str| {
+        let def = ir
+            .lines()
+            .find(|l| l.starts_with("define ") && l.contains(&format!("@{f}(")))
+            .unwrap_or_else(|| panic!("no definition of {f} in the probe's IR"));
+        if def.contains("sret") {
+            SmallReturn::Sret
+        } else if def.contains(" void @") {
+            panic!("{f} returns void without sret, an unknown convention: {def}")
+        } else {
+            SmallReturn::Registers
+        }
+    };
+    let (three, four) = (classify("oxivgl_probe3"), classify("oxivgl_probe4"));
+    assert_eq!(three, four, "3- and 4-byte structs return differently; unknown convention");
+    three
+}
+
+/// One `pub fn` item from an `unsafe extern "C"` block.
+struct ExternFn {
+    attrs: Vec<String>,
+    name: String,
+    /// `(name, type)` per argument, as bindgen wrote them.
+    args: Vec<(String, String)>,
+    ret: String,
+}
+
+/// Splits at commas outside any brackets.
+fn split_top_level(s: &str) -> Vec<String> {
+    let (mut parts, mut cur, mut depth, mut prev) = (Vec::new(), String::new(), 0i32, ' ');
+    for ch in s.chars() {
+        match ch {
+            '(' | '<' | '[' => depth += 1,
+            // The `>` of `->` in a function-pointer type closes nothing.
+            '>' if prev == '-' => {}
+            ')' | '>' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(ch);
+        prev = ch;
+    }
+    parts.push(cur);
+    parts.into_iter().map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()).collect()
+}
+
+fn parse_extern_fn(item: &str) -> Option<ExternFn> {
+    let mut attrs = Vec::new();
+    let mut rest = item.trim();
+    while rest.starts_with('#') {
+        let end = rest.find(']')? + 1;
+        attrs.push(rest[..end].to_owned());
+        rest = rest[end..].trim_start();
+    }
+    let rest = rest.strip_prefix("pub fn ")?;
+    let open = rest.find('(')?;
+    let name = rest[..open].trim().to_owned();
+    let (mut depth, mut close) = (0i32, None);
+    for (i, ch) in rest[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let args = split_top_level(&rest[open + 1..close])
+        .into_iter()
+        .map(|a| {
+            if a == "..." {
+                return ("...".to_owned(), String::new());
+            }
+            let (n, t) = a.split_once(':').expect("bindgen names every argument");
+            (n.trim().to_owned(), t.split_whitespace().collect::<Vec<_>>().join(" "))
+        })
+        .collect();
+    let ret = rest[close + 1..].trim().strip_prefix("->")?.trim().to_owned();
+    Some(ExternFn { attrs, name, args, ret })
+}
+
+/// The `(start, end)` byte ranges of every `unsafe extern "C" { .. }` block's body.
+fn extern_blocks(code: &str) -> Vec<(usize, usize)> {
+    const OPEN: &str = "unsafe extern \"C\" {";
+    let mut blocks = Vec::new();
+    let mut from = 0;
+    while let Some(p) = code[from..].find(OPEN) {
+        let body = from + p + OPEN.len();
+        let mut depth = 1i32;
+        let mut end = None;
+        for (i, ch) in code[body..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(body + i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = end.expect("an extern block closes");
+        blocks.push((body, end));
+        from = end;
+    }
+    blocks
+}
+
+/// `sizeof` of each named C type, from the compiler that builds LVGL.
+fn c_sizes(e: &EspC, cc_args: &[&str], header: &Path, types: &[String], out: &Path) -> Vec<usize> {
+    let mut src = format!("#include \"{}\"\n", header.display());
+    for (i, t) in types.iter().enumerate() {
+        src.push_str(&format!("const unsigned oxivgl_sz_{i} = sizeof({t});\n"));
+    }
+    let ir = compile_ir(e, cc_args, &src, out, "oxivgl_sizes");
+    (0..types.len())
+        .map(|i| {
+            let line = ir
+                .lines()
+                .find(|l| l.starts_with(&format!("@oxivgl_sz_{i} ")))
+                .unwrap_or_else(|| panic!("no size for {} in the IR", types[i]));
+            let v = line.split(" i32 ").nth(1).expect("an i32 constant");
+            v.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+        })
+        .collect()
+}
+
+/// Argument words a type takes, given the sizes of the aggregates.
+fn arg_words(ty: &str, sizes: &std::collections::BTreeMap<String, usize>) -> usize {
+    let bare = ty.rsplit("::").next().unwrap_or(ty).trim();
+    if let Some(size) = sizes.get(bare) {
+        size.div_ceil(4)
+    } else if ["u64", "i64", "f64", "c_longlong", "c_ulonglong", "c_double"].contains(&bare) {
+        // Aligned to an even register: count the worst case.
+        3
+    } else {
+        1
+    }
+}
+
+/// Rewrites the bindings so every function returning an aggregate of at most
+/// 4 bytes is called the way the C compiler built it.
+fn fix_small_aggregate_returns(path: &Path, e: &EspC, cc_args: &[&str], header: &Path, out: &Path) {
+    if probe_small_return(e, cc_args, out) == SmallReturn::Registers {
+        return;
+    }
+    let code = fs::read_to_string(path).unwrap();
+    // bindgen formats its output only where it finds rustfmt, so nothing here relies on
+    // line breaks or spacing.
+    let mut aggregates = std::collections::BTreeSet::new();
+    for kw in ["pub struct ", "pub union "] {
+        for (i, _) in code.match_indices(kw) {
+            let name: String =
+                code[i + kw.len()..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            aggregates.insert(name);
+        }
+    }
+    let blocks = extern_blocks(&code);
+    let items: Vec<(usize, usize, ExternFn)> = blocks
+        .iter()
+        .filter_map(|&(s, e)| parse_extern_fn(code[s..e].trim().trim_end_matches(';')).map(|f| (s, e, f)))
+        .filter(|(_, _, f)| aggregates.contains(&f.ret))
+        .collect();
+    // Sizes of every aggregate these functions return or take.
+    let mut types: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (_, _, f) in &items {
+        types.insert(f.ret.clone());
+        for (_, t) in &f.args {
+            let bare = t.rsplit("::").next().unwrap_or(t).trim().to_owned();
+            if aggregates.contains(&bare) {
+                types.insert(bare);
+            }
+        }
+    }
+    let types: Vec<String> = types.into_iter().collect();
+    let sizes: std::collections::BTreeMap<String, usize> =
+        types.iter().cloned().zip(c_sizes(e, cc_args, header, &types, out)).collect();
+
+    let (mut rewritten, mut tail, mut last, mut bound) = (String::new(), String::new(), 0, 0usize);
+    for (s, end, f) in &items {
+        if sizes[&f.ret] > 4 {
+            continue;
+        }
+        assert!(
+            f.args.iter().all(|(n, _)| n != "..."),
+            "{} is variadic and returns a small struct via sret: no binding can forward it",
+            f.name,
+        );
+        // The explicit pointer takes a register that clang's frontend does not
+        // count; harmless unless the arguments come near the register budget.
+        let words: usize = 1 + f.args.iter().map(|(_, t)| arg_words(t, &sizes)).sum::<usize>();
+        assert!(
+            words <= ARG_REGISTER_WORDS,
+            "{} returns a {}-byte {} via sret with {words} argument words: past the {ARG_REGISTER_WORDS} \
+             registers, clang and this binding may place its arguments differently",
+            f.name,
+            sizes[&f.ret],
+            f.ret,
+        );
+        let link = f
+            .attrs
+            .iter()
+            .filter(|a| a.contains("link_name"))
+            .find_map(|a| a.split('"').nth(1))
+            .unwrap_or(&f.name);
+        let raw = format!("{}__oxivgl_sret", f.name);
+        let params: Vec<String> = f.args.iter().map(|(n, t)| format!("{n}: {t}")).collect();
+        let names: Vec<&str> = f.args.iter().map(|(n, _)| n.as_str()).collect();
+        rewritten.push_str(&code[last..*s]);
+        rewritten.push_str(&format!(
+            "\n    #[link_name = \"{link}\"]\n    fn {raw}(oxivgl_ret: *mut {ret}{sep}{params});",
+            ret = f.ret,
+            sep = if params.is_empty() { "" } else { ", " },
+            params = params.join(", "),
+        ));
+        last = *end;
+        bound += 1;
+        tail.push_str(&format!(
+            "/// `{name}`, called the way the C compiler built it: its {size}-byte result comes\n\
+             /// back through a hidden pointer (see oxivgl-sys/build.rs).\n\
+             #[inline]\n\
+             pub unsafe fn {name}({params}) -> {ret} {{\n    \
+                 let mut oxivgl_ret = ::core::mem::MaybeUninit::<{ret}>::uninit();\n    \
+                 unsafe {{ {raw}(oxivgl_ret.as_mut_ptr(){sep}{names}) }};\n    \
+                 unsafe {{ oxivgl_ret.assume_init() }}\n}}\n",
+            name = f.name,
+            size = sizes[&f.ret],
+            ret = f.ret,
+            params = params.join(", "),
+            sep = if names.is_empty() { "" } else { ", " },
+            names = names.join(", "),
+        ));
+    }
+    // lv_color_hex and its kin exist in every LVGL: under sret, finding none means this
+    // parser failed to read the bindings, which must not pass as "nothing to do".
+    assert!(bound > 0, "the compiler returns small structs via sret, yet no binding was rewritten");
+    rewritten.push_str(&code[last..]);
+    rewritten.push('\n');
+    rewritten.push_str(&tail);
+    fs::write(path, rewritten).unwrap();
 }
 
 fn canonicalize(path: impl AsRef<Path>) -> PathBuf {
