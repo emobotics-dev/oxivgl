@@ -596,6 +596,10 @@ fn main() {
         .collect();
 
     let bindings = bindings
+        // Formatted in-process, so the bindings read the same wherever they are built: by
+        // default bindgen runs an external rustfmt when it finds one and emits unformatted
+        // tokens when it does not, and every parser below would meet either.
+        .formatter(bindgen::Formatter::Prettyplease)
         .generate_comments(false)
         .derive_default(true)
         .layout_tests(false)
@@ -737,7 +741,9 @@ fn fix_bindgen_transmutes(path: &Path) {
             }
             end += ch.len_utf8();
         }
-        let inner = code[inner_start..end].to_string();
+        // A multi-line call carries a trailing comma (`transmute(x,)`), which would turn
+        // the replacement into a one-element tuple.
+        let inner = code[inner_start..end].trim_end().trim_end_matches(',').to_string();
         let replacement = format!("({}) as _", inner);
         code = format!("{}{}{}", &code[..start], replacement, &code[end + 1..]);
     }
