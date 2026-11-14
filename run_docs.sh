@@ -40,7 +40,7 @@ if [ "$CHECK" -eq 1 ]; then
     # grepping `^(error|warning)` matches nothing and the real rustdoc
     # errors vanish — CI then only prints "FAIL: doc build failed".
     out=$(CARGO_TERM_COLOR=never RUSTDOCFLAGS="-W missing-docs" \
-        cargo +nightly doc \
+        cargo +esp doc \
             --target "$TARGET" \
             --no-deps \
             --color never \
@@ -70,7 +70,7 @@ fi
 OPEN_FLAG=""
 [ "$OPEN" -eq 1 ] && OPEN_FLAG="--open"
 
-cargo +nightly doc \
+cargo +esp doc \
     --target "$TARGET" \
     --no-deps \
     -j1 \

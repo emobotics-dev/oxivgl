@@ -15,10 +15,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Build & Test
 
-Toolchain: `nightly` (set via `rust-toolchain.toml`); `esp` for Xtensa cross-builds.
+Toolchain: `esp` for host and every target (set via `rust-toolchain.toml`), the one
+CI builds with. No GCC: esp-clang compiles LVGL's C for all three boards, the Xtensa
+boards link with `ld.lld`.
 
-`LIBCLANG_PATH` is set to `/usr/lib64` in `.cargo/config.toml` for host builds.
-For Xtensa targets, `oxivgl-sys/build.rs` auto-detects the ESP clang.
+`LIBCLANG_PATH` names esp-clang (the CI image and the devcontainer set it), which
+`oxivgl-sys/build.rs` compiles with; host builds point it at the native libclang
+through `llvm-config`, as `run_tests.sh` does.
 
 ```sh
 # Check host (std, no ESP toolchain needed):
@@ -85,13 +88,11 @@ cargo test to_lvgl_half
 - **CI** lives in `.forgejo/workflows/ci.yml`, on the self-hosted `rust`/`esp32`
   runners. Host legs (unit/doc/integration/pool/leak/doc-audit/screenshots) plus
   a firmware leg per board, behind a single `ci-passed` aggregate gate.
-- **CI image**: everything runs in `registry:3000/emobotics/oxivgl/oxivgl-ci:vN`,
-  built `FROM m5stack-core-ci` by `.forgejo/workflows/build-ci-image.yml`. It
-  bakes the host extras (nightly, SDL2, native libclang) at **image-build time** —
-  no job installs anything at runtime (`conventions/containers.md §1`). The push
-  authenticates via the `REGISTRY_TOKEN` secret as the `REGISTRY_USER` variable.
-  The `:vN` tag is immutable: bump it in the Dockerfile-change commit (Dockerfile
-  + `build-ci-image.yml` + `ci.yml` in lockstep); never move an existing tag.
+- **CI image**: everything runs in `registry:3000/emobotics/ci-images/esp-ci:vN`, the
+  image of every emobotics ESP repo (built in `emobotics/ci-images`), with everything
+  baked at **image-build time** — no job installs anything at runtime
+  (`conventions/containers.md §1`). The devcontainer copies from `esp-dev:vN`, the same
+  version, which ci.yml checks; tags are immutable, a new image is a new `N`.
 
 ## Architecture
 

@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use sha2::{Digest, Sha256};
@@ -25,64 +24,49 @@ fn bindgen_clang_target(target: &str) -> String {
     }
 }
 
-fn which(bin: &str) -> Option<PathBuf> {
-    env::var_os("PATH").and_then(|paths| {
-        env::split_paths(&paths)
-            .map(|d| d.join(bin))
-            .find(|p| p.is_file())
-    })
+
+
+
+/// The C toolchain for an ESP target: esp-clang (LLVM, the compiler that builds the Rust side
+/// too), found beside the libclang `LIBCLANG_PATH` names, with no C library. LVGL sees clang's
+/// freestanding headers plus `shims/libc`, the declarations of exactly what the Rust side
+/// provides, so no GCC sysroot is involved for either board.
+struct EspC {
+    cc: PathBuf,
+    ar: PathBuf,
+    /// For the compiler and for bindgen alike (the target triple goes separately to bindgen).
+    flags: Vec<String>,
+    target: &'static str,
 }
 
-/// `riscv32-esp-elf-gcc` (newlib). Not host clang; not a crate-local stdint shim.
-fn find_riscv32_esp_elf_gcc() -> Option<PathBuf> {
-    if let Ok(p) = env::var("RISCV32_ESP_ELF_GCC") {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Some(p) = which("riscv32-esp-elf-gcc") {
-        return Some(p);
-    }
-    let mut roots = Vec::new();
-    if let Ok(p) = env::var("IDF_TOOLS_PATH") {
-        roots.push(PathBuf::from(p).join("tools/riscv32-esp-elf"));
-    }
-    if let Ok(h) = env::var("HOME") {
-        roots.push(PathBuf::from(h).join(".espressif/tools/riscv32-esp-elf"));
-    }
-    roots.push(PathBuf::from("/opt/riscv32-esp-elf"));
-    for root in roots {
-        let direct = root.join("bin/riscv32-esp-elf-gcc");
-        if direct.is_file() {
-            return Some(direct);
-        }
-        if let Ok(rd) = fs::read_dir(&root) {
-            for ent in rd.flatten() {
-                let gcc = ent.path().join("riscv32-esp-elf/bin/riscv32-esp-elf-gcc");
-                if gcc.is_file() {
-                    return Some(gcc);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn gcc_print_sysroot(gcc: &Path) -> PathBuf {
-    let out = Command::new(gcc)
-        .arg("-print-sysroot")
-        .output()
-        .unwrap_or_else(|e| panic!("{} -print-sysroot: {e}", gcc.display()));
-    assert!(
-        out.status.success(),
-        "{} -print-sysroot failed: {}",
-        gcc.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    assert!(!s.is_empty(), "{} -print-sysroot was empty", gcc.display());
-    PathBuf::from(s)
+fn esp_c(target: &str, shims_dir: &Path) -> Option<EspC> {
+    // No `-mlongcalls`: GCC's flag, which clang ignores with a warning; its Xtensa calls
+    // already go through `l32r` + `callx8`, reaching the whole address space.
+    let (target_triple, arch): (&'static str, &[&str]) = if target.starts_with("xtensa-esp32s3") {
+        ("xtensa-esp-elf", &["-mcpu=esp32s3"])
+    } else if target.starts_with("xtensa-esp32-") {
+        ("xtensa-esp-elf", &["-mcpu=esp32"])
+    } else if target.starts_with("riscv32imafc") && target.contains("none-elf") {
+        ("riscv32-esp-elf", &["-march=rv32imafc", "-mabi=ilp32f"])
+    } else {
+        return None;
+    };
+    println!("cargo:rerun-if-env-changed=LIBCLANG_PATH");
+    let lib = PathBuf::from(env::var("LIBCLANG_PATH").unwrap_or_else(|_| {
+        panic!("LIBCLANG_PATH is not set: it names esp-clang's lib dir, beside its bin/clang")
+    }));
+    let bin = lib.parent().expect("LIBCLANG_PATH has a parent").join("bin");
+    let (cc, ar) = (bin.join("clang"), bin.join("llvm-ar"));
+    assert!(cc.exists(), "no esp-clang at {} (LIBCLANG_PATH={}): the whole LLVM is needed, espup --extended-llvm", cc.display(), lib.display());
+    assert!(ar.exists(), "no llvm-ar at {}", ar.display());
+    let mut flags: Vec<String> = arch.iter().map(|f| f.to_string()).collect();
+    flags.push("-nostdlibinc".into());
+    // The shims are the whole sysroot. Without one, the driver matches the flags against
+    // esp-clang's bundled multilibs, which have no rv32imafc, and warns on every file.
+    flags.push(format!("--sysroot={}", shims_dir.display()));
+    flags.push("-isystem".into());
+    flags.push(shims_dir.join("libc").to_string_lossy().into_owned());
+    Some(EspC { cc, ar, flags, target: target_triple })
 }
 
 const LVGL_VERSION: &str = "9.5.0";
@@ -461,27 +445,21 @@ fn main() {
 
     let mut cfg = Build::new();
     let target_str = env::var("TARGET").unwrap_or_default();
-    if target_str.starts_with("xtensa-") {
-        cfg.flag("-mlongcalls");
-    }
-    let riscv_gcc = if target_str.starts_with("riscv32") {
-        find_riscv32_esp_elf_gcc()
-    } else {
-        None
-    };
-    if target_str.starts_with("riscv32") {
-        let gcc = riscv_gcc.clone().unwrap_or_else(|| {
-            panic!(
-                "riscv32-esp-elf-gcc not found (PATH, RISCV32_ESP_ELF_GCC, \
-                 ~/.espressif/tools/riscv32-esp-elf, /opt/riscv32-esp-elf). \
-                 Install Espressif's RISC-V GCC (newlib); do not use host clang."
-            )
-        });
-        println!("cargo:rerun-if-env-changed=RISCV32_ESP_ELF_GCC");
-        println!("cargo:rerun-if-env-changed=IDF_TOOLS_PATH");
-        cfg.compiler(&gcc);
-        cfg.flag("-march=rv32imafc");
-        cfg.flag("-mabi=ilp32f");
+    let esp = esp_c(&target_str, &shims_dir);
+    if let Some(e) = &esp {
+        cfg.compiler(&e.cc).archiver(&e.ar).flag(format!("--target={}", e.target));
+        for f in &e.flags {
+            cfg.flag(f);
+        }
+        // For the crates that compile C against LVGL (image assets, fonts), via `links = "lv"`.
+        println!("cargo:ESP_CC={}", e.cc.display());
+        println!("cargo:ESP_AR={}", e.ar.display());
+        println!("cargo:ESP_CFLAGS=--target={} {}", e.target, e.flags.join(" "));
+        // bindgen adds the include dirs of a `clang` executable it looks up on its own
+        // (CLANG_PATH, then llvm-config, then PATH). A host clang found that way stacks its
+        // resource dir on esp-clang's: both stdint.h share one include guard, so the first
+        // takes it, defers to the second, and the second defines nothing. One clang for both.
+        env::set_var("CLANG_PATH", &e.cc);
     }
     if let Some(p) = &font_extra_src {
         add_c_files(&mut cfg, p)
@@ -535,56 +513,18 @@ fn main() {
         "-fvisibility=default",
     ];
 
-    // For Xtensa targets, auto-detect the ESP-capable clang if LIBCLANG_PATH
-    // doesn't already point to one. The system clang doesn't understand Xtensa.
     let target = env::var("TARGET").expect("Cargo build scripts always have TARGET");
-    if target.starts_with("xtensa-") {
-        let current = env::var("LIBCLANG_PATH").unwrap_or_default();
-        if !current.contains("esp") {
-            // Search common ESP clang locations (devcontainer, CI image).
-            let suffix = "toolchains/esp/xtensa-esp32-elf-clang/esp-20.1.1_20250829/esp-clang/lib";
-            let candidates = [
-                format!("{}/.rustup/{suffix}", env::var("HOME").unwrap_or_default()),
-                format!("{}/{suffix}", env::var("RUSTUP_HOME").unwrap_or_default()),
-            ];
-            for path in &candidates {
-                if std::path::Path::new(path).exists() {
-                    env::set_var("LIBCLANG_PATH", path);
-                    break;
-                }
-            }
-        }
-    }
 
     // Set correct target triple for bindgen when cross-compiling
-    let host = env::var("HOST").expect("Cargo build scripts always have HOST");
     let clang_target = bindgen_clang_target(&target);
-    let riscv_sysroot = riscv_gcc.as_ref().map(|g| gcc_print_sysroot(g));
-    let riscv_sysroot_s = riscv_sysroot
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned());
-    let riscv_include_s = riscv_sysroot
-        .as_ref()
-        .map(|p| p.join("include").to_string_lossy().into_owned());
     // Name the target even when it is the host. Without this bindgen parses with
     // whatever the loaded libclang defaults to, so a host build is correct only
     // when that happens to be a host clang: an esp-clang LIBCLANG_PATH defaults
     // to Xtensa and the host build dies on `left: 4, right: 8`.
     cc_args.push("-target");
     cc_args.push(clang_target.as_str());
-    if target != host {
-        if target.starts_with("riscv32imafc") {
-            cc_args.push("-march=rv32imafc");
-            cc_args.push("-mabi=ilp32f");
-            if let (Some(sys), Some(inc)) = (riscv_sysroot_s.as_deref(), riscv_include_s.as_deref())
-            {
-                cc_args.push("--sysroot");
-                cc_args.push(sys);
-                cc_args.push("-isystem");
-                cc_args.push(inc);
-            }
-        }
-    }
+    let esp_flags: Vec<&str> = esp.iter().flat_map(|e| e.flags.iter().map(String::as_str)).collect();
+    cc_args.extend(esp_flags);
 
     let mut additional_args = Vec::new();
     // Add SDL2 include paths for bindgen on host builds

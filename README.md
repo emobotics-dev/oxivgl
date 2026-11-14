@@ -319,10 +319,10 @@ the `m5stack-core` BSP, and oxivgl's chip feature. See `examples/common`.
 
 ```sh
 # Host check:
-LIBCLANG_PATH=/usr/lib64 cargo +nightly check --target x86_64-unknown-linux-gnu
+LIBCLANG_PATH=$(llvm-config --libdir) cargo +esp check --target x86_64-unknown-linux-gnu
 
 # Host tests:
-LIBCLANG_PATH=/usr/lib64 cargo +nightly test --target x86_64-unknown-linux-gnu
+LIBCLANG_PATH=$(llvm-config --libdir) cargo +esp test --target x86_64-unknown-linux-gnu
 
 # Embedded check (requires Xtensa toolchain); the chip feature selects the target:
 cargo +esp -Zbuild-std=alloc,core check --target xtensa-esp32-none-elf --features esp-hal,esp32,log-04

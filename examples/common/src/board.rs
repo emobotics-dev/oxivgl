@@ -468,7 +468,7 @@ macro_rules! board_body {
                 }
             }
 
-            esp_rtos::start(b.system.timer0_0, b.system.sw_int.intr0);
+            esp_rtos::start(b.system.timer0_0);
             $crate::log::info!("Embassy initialized");
 
             let (dma_rx, dma_tx) = dma_bufs();
@@ -506,7 +506,7 @@ macro_rules! board_body {
             // Flush runs on a high-priority interrupt executor (stock), or on
             // its own thread ranked just above render (threaded).
             $crate::board_flush_spawn!(
-                $mode, b.system.sw_int.intr1, driver
+                $mode, b.system.sw_int.intr2, driver
             );
 
             // Unify the per-board input source into one local so the spawn can

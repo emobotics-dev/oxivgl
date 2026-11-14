@@ -1,2 +1,3 @@
 [toolchain]
-channel = "nightly"
+# One toolchain for host and targets: the esp channel CI builds with (ci-images' esp-ci).
+channel = "esp"

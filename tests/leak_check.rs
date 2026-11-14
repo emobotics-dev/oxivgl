@@ -27,7 +27,7 @@
 //! C-side assertion is `#[cfg(lvgl_builtin_malloc)]` and compiles out entirely
 //! under CLIB rather than silently passing. See `oxivgl::mem`.
 //!
-//! Run with: `SDL_VIDEODRIVER=dummy cargo +nightly test --test leak_check
+//! Run with: `SDL_VIDEODRIVER=dummy cargo +esp test --test leak_check
 //!   --target x86_64-unknown-linux-gnu -- --test-threads=1`, or
 //! `./run_tests.sh leak`. `--test-threads=1` is required — LVGL is
 //! single-threaded and each child inherits one process-wide allocator counter.
