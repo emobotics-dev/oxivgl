@@ -30,6 +30,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **LVGL patch 0010: dirty areas join when one redraw costs less than two.**
+  `LV_REFR_AREA_OVERHEAD_PX` (default 0, upstream's rule) prices an area's fixed
+  cost in pixels: the tree walk, the draw tasks under it and a flush. LVGL
+  joined only overlapping areas, so stripes that touch, such as a column of
+  labels, were redrawn one area each. Patch 0008 made label areas exact, which
+  stopped them overlapping and split a terminal's lines into one area each:
+  on a CoreS3, 6.4 KiB flushes instead of 13.2 KiB and frames 30 % longer.
+  At 5800 px there, frames take 36 ms against 51 ms with 0008 alone and 39 ms
+  without it, so 0008 keeps its smaller areas and loses its cost (10 sessions
+  per window, interleaved). `examples/conf` sets it, so the tests join.
 - **LVGL patch 0008: a label's extra draw area is its font's real overhang.**
   LVGL reserved `line_height / 4` on every side for glyphs reaching out of the
   box, and repainted that margin on every text change: a 28 px value redrew
