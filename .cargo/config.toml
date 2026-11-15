@@ -1,18 +1,12 @@
+# No linker here: the image names it, with the C toolchain (`ESP_TOOLCHAIN`, docs/toolchains.md):
+# ld.lld in ci-images' esp-ci/esp-dev, GCC into GNU ld in esp-ci-gcc.
 [target.xtensa-esp32-none-elf]
 runner = "espflash flash --monitor --chip esp32 --baud 1000000 --flash-freq 80mhz"
-# ld.lld, as the image puts it on PATH (ci-images' esp-llvm): the toolchain carries no GCC, and
-# rustc's own rust-lld cannot link Espressif's GCC-built libraries on Xtensa.
-linker = "ld.lld"
-rustflags = [
-  "-C", "linker-flavor=ld.lld",
-]
 
 [target.xtensa-esp32s3-none-elf]
 runner = "probe-rs run --chip=esp32s3 --preverify --always-print-stacktrace --no-location --catch-hardfault --idf-flash-freq 80mhz"
-linker = "ld.lld"
 rustflags = [
   "-C", "force-frame-pointers=yes",
-  "-C", "linker-flavor=ld.lld",
 ]
 
 [env]

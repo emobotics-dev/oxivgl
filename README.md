@@ -55,6 +55,8 @@ oxivgl = { git = "https://github.com/emobotics-dev/oxivgl" }
 
 **Requires Rust nightly.** The primary target is ESP32 (Xtensa), which depends on a nightly-based toolchain (`cargo +esp`), `esp-hal` unstable features, and `embassy-executor` nightly. Since every ESP32 user already needs nightly, the host build (used for testing, docs, and development only) uses nightly too — this avoids split toolchain complexity and lets the library use edition 2024 features like `#[unsafe(no_mangle)]` and `#[collapse_debuginfo]`.
 
+**C toolchain:** LVGL's C is compiled by esp-clang (`ESP_TOOLCHAIN=llvm`, every routine build) or by Espressif's GCC (`ESP_TOOLCHAIN=gcc`, for comparisons), whichever the build image names; on ESP targets the build requires the variable. What differs between the two, and what was measured: [`docs/toolchains.md`](docs/toolchains.md).
+
 ## Status
 
 oxivgl is under active development. Even if it has reached some degree of maturity and is used intensively by our own embedded projects, it is **not guaranteed to be API-stable** yet — expect breaking changes to happen frequently. Currently, oxivgl does not map 100% of LVGL's features but covers a majority of all APIs demonstrated and used by the comprehensive set of LVGL examples. If you miss a feature that is important for you, you are more than welcome to contribute by writing issues and submitting PRs!

@@ -27,16 +27,25 @@ fn bindgen_clang_target(target: &str) -> String {
 
 
 
-/// The C toolchain for an ESP target: esp-clang (LLVM, the compiler that builds the Rust side
-/// too), found beside the libclang `LIBCLANG_PATH` names, with no C library. LVGL sees clang's
-/// freestanding headers plus `shims/libc`, the declarations of exactly what the Rust side
-/// provides, so no GCC sysroot is involved for either board.
+/// The C toolchain for an ESP target, the one `ESP_TOOLCHAIN` names (`docs/toolchains.md`):
+/// `llvm`, esp-clang found beside the libclang `LIBCLANG_PATH` names, or `gcc`, Espressif's GCC
+/// from PATH. Either sees its own freestanding headers plus `shims/libc`, the declarations of
+/// exactly what the Rust side provides, and no C library.
 struct EspC {
+    /// The C compiler: esp-clang, or GCC under `ESP_TOOLCHAIN=gcc`.
     cc: PathBuf,
+    /// esp-clang in both cases: bindgen's clang, and the IR probe's.
+    clang: PathBuf,
     ar: PathBuf,
-    /// For the compiler and for bindgen alike (the target triple goes separately to bindgen).
+    /// The C compiler's own flags, its target included.
+    cc_flags: Vec<String>,
+    /// bindgen's: it parses with libclang whichever compiler builds the C (the target
+    /// triple goes separately to bindgen).
     flags: Vec<String>,
     target: &'static str,
+    /// `ESP_TOOLCHAIN=gcc`: Espressif's GCC compiles the C. It returns small structs in
+    /// registers, as rustc does, so the bindings need no sret rewrite.
+    gcc: bool,
 }
 
 fn esp_c(target: &str, shims_dir: &Path) -> Option<EspC> {
@@ -66,7 +75,61 @@ fn esp_c(target: &str, shims_dir: &Path) -> Option<EspC> {
     flags.push(format!("--sysroot={}", shims_dir.display()));
     flags.push("-isystem".into());
     flags.push(shims_dir.join("libc").to_string_lossy().into_owned());
-    Some(EspC { cc, ar, flags, target: target_triple })
+    println!("cargo:rerun-if-env-changed=ESP_TOOLCHAIN");
+    match env::var("ESP_TOOLCHAIN").as_deref() {
+        Ok("llvm") => {
+            let mut cc_flags = vec![format!("--target={target_triple}")];
+            cc_flags.extend(flags.iter().cloned());
+            Some(EspC { clang: cc.clone(), cc, ar, cc_flags, flags, target: target_triple, gcc: false })
+        }
+        Ok("gcc") => {
+            let (gcc, gcc_ar, cc_flags) = esp_gcc(target, shims_dir);
+            Some(EspC { cc: gcc, clang: cc, ar: gcc_ar, cc_flags, flags, target: target_triple, gcc: true })
+        }
+        Ok(other) => panic!(
+            "ESP_TOOLCHAIN={other:?} for {target}: it must be `llvm` or `gcc`, the image's C toolchain \
+             (ci-images' esp-ci and esp-ci-gcc set it)"
+        ),
+        Err(_) => panic!(
+            "ESP_TOOLCHAIN is not set for {target}: it names the image's C toolchain, `llvm` or `gcc` \
+             (ci-images' esp-ci and esp-ci-gcc set it), and nothing guesses it"
+        ),
+    }
+}
+
+/// Espressif's GCC for `target`, from PATH: the compiler, its archiver and its flags. The same
+/// `shims/libc` as for clang, beside GCC's own freestanding headers, so both compilers see one
+/// C library.
+fn esp_gcc(target: &str, shims_dir: &Path) -> (PathBuf, PathBuf, Vec<String>) {
+    let (prefix, arch): (&str, &[&str]) = if target.starts_with("xtensa-esp32s3") {
+        ("xtensa-esp32s3-elf", &["-mlongcalls"])
+    } else if target.starts_with("xtensa-esp32-") {
+        ("xtensa-esp32-elf", &["-mlongcalls"])
+    } else {
+        ("riscv32-esp-elf", &["-march=rv32imafc", "-mabi=ilp32f"])
+    };
+    let cc = PathBuf::from(format!("{prefix}-gcc"));
+    // GCC's own freestanding headers (stddef.h, stdint-gcc.h, ...). `-print-file-name` echoes
+    // the bare name for a directory it does not have, so only existing ones are passed.
+    let builtin = |name: &str| -> Option<String> {
+        let out = std::process::Command::new(&cc)
+            .arg(format!("-print-file-name={name}"))
+            .output()
+            .unwrap_or_else(|e| panic!("ESP_TOOLCHAIN=gcc, but {} cannot run: {e}", cc.display()));
+        let dir = String::from_utf8(out.stdout).expect("a path").trim().to_owned();
+        Path::new(&dir).is_dir().then_some(dir)
+    };
+    let mut flags: Vec<String> = arch.iter().map(|f| f.to_string()).collect();
+    // GCC's limits.h hands over to the C library's unless `_LIBC_LIMITS_H_` says that one is
+    // already accounted for; there is none, so GCC's own definitions are the whole header.
+    flags.extend(["-ffreestanding".into(), "-nostdinc".into(), "-D_LIBC_LIMITS_H_".into(), "-isystem".into()]);
+    flags.push(shims_dir.join("libc").to_string_lossy().into_owned());
+    let include = builtin("include").unwrap_or_else(|| panic!("{} has no include directory", cc.display()));
+    for dir in std::iter::once(include).chain(builtin("include-fixed")) {
+        flags.push("-isystem".into());
+        flags.push(dir);
+    }
+    (cc, PathBuf::from(format!("{prefix}-ar")), flags)
 }
 
 const LVGL_VERSION: &str = "9.5.0";
@@ -447,19 +510,21 @@ fn main() {
     let target_str = env::var("TARGET").unwrap_or_default();
     let esp = esp_c(&target_str, &shims_dir);
     if let Some(e) = &esp {
-        cfg.compiler(&e.cc).archiver(&e.ar).flag(format!("--target={}", e.target));
-        for f in &e.flags {
+        // The C flags are the toolchain's, set here. Inherited rustflags (the CoreS3's
+        // force-frame-pointers) were never applied anyway: cc probed them unsupported and warned.
+        cfg.compiler(&e.cc).archiver(&e.ar).inherit_rustflags(false);
+        for f in &e.cc_flags {
             cfg.flag(f);
         }
         // For the crates that compile C against LVGL (image assets, fonts), via `links = "lv"`.
         println!("cargo:ESP_CC={}", e.cc.display());
         println!("cargo:ESP_AR={}", e.ar.display());
-        println!("cargo:ESP_CFLAGS=--target={} {}", e.target, e.flags.join(" "));
+        println!("cargo:ESP_CFLAGS={}", e.cc_flags.join(" "));
         // bindgen adds the include dirs of a `clang` executable it looks up on its own
         // (CLANG_PATH, then llvm-config, then PATH). A host clang found that way stacks its
         // resource dir on esp-clang's: both stdint.h share one include guard, so the first
         // takes it, defers to the second, and the second defines nothing. One clang for both.
-        env::set_var("CLANG_PATH", &e.cc);
+        env::set_var("CLANG_PATH", &e.clang);
     }
     if let Some(p) = &font_extra_src {
         add_c_files(&mut cfg, p)
@@ -630,7 +695,7 @@ fn main() {
 
     // Before anything reads the bindings: functions returning a struct of at
     // most 4 bytes are declared the way the C compiler returns it.
-    if let Some(e) = &esp {
+    if let Some(e) = esp.as_ref().filter(|e| !e.gcc) {
         fix_small_aggregate_returns(&bindings_path, e, &cc_args, &shims_dir.join("lvgl_sys.h"), &out_path);
     }
 
@@ -856,15 +921,15 @@ fn compile_ir(e: &EspC, cc_args: &[&str], src: &str, out: &Path, name: &str) -> 
         }
     }
     let target = format!("--target={}", e.target);
-    let status = std::process::Command::new(&e.cc)
+    let status = std::process::Command::new(&e.clang)
         .arg(&target)
         .args(&args)
         .args(["-S", "-emit-llvm", "-O0", "-o"])
         .arg(&ll)
         .arg(&c)
         .status()
-        .unwrap_or_else(|err| panic!("cannot run {}: {err}", e.cc.display()));
-    assert!(status.success(), "{} failed on {}", e.cc.display(), c.display());
+        .unwrap_or_else(|err| panic!("cannot run {}: {err}", e.clang.display()));
+    assert!(status.success(), "{} failed on {}", e.clang.display(), c.display());
     fs::read_to_string(&ll).unwrap()
 }
 
