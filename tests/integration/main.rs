@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Integration tests — exercise widgets against a real (headless) LVGL instance.
 //!
-//! Run with: `SDL_VIDEODRIVER=dummy cargo +nightly test --test integration
+//! Run with: `SDL_VIDEODRIVER=dummy cargo +esp test --test integration
 //!   --target x86_64-unknown-linux-gnu -- --test-threads=1`
 
 // Tests exercise the deprecated inline style setters to verify they still work.

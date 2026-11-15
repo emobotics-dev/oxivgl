@@ -131,35 +131,14 @@ esp-sync               = { version = "0.3.0" }
 # examples/common (a missing env! is a compile error, not a silent gap).
 # Dev-dependency only — never part of the published library.
 #
-# Pinned to `cdf301b`, the head of m5stack-core's release-candidate branch
-# (its PR #110) and the exact rev the full-stack HIL suite ran against: 29 tests
-# across both boards, including the layer-starve A/B. A rev, not a branch —
-# a branch pin resolves to whatever the head is at build time and is not
+# Pinned to `dfdcdc1`, m5stack-core's master: the rev oxicharge builds both
+# boards with on the esp-hal fork's 3853d8b7, under the esp 1.100 toolchain
+# (no GCC; the Xtensa boards link with ld.lld). An older pin cannot resolve
+# beside that fork: its esp-radio pins an esp-rom-sys the fork no longer has, and
+# esp-rom-sys may exist only once in a graph (`links`). A rev, not a branch — a
+# branch pin resolves to whatever the head is at build time and is not
 # reproducible.
-#
-# A PR-branch rev is deliberate, not a stopgap: m5stack-core is a
-# dev-dependency here, used only to build the examples, and `cargo publish`
-# never carries it — so no consumer of the crate resolves it at all. Waiting for
-# #110 to merge would be a cyclic wait, since its merge waits on us. Their master
-# is not an option regardless: it still carries `esp-hal = "=1.2.0-rc.0"`, an
-# exact pin that cannot resolve beside our patch supplying 1.2.1.
-#
-# What the bump buys, beyond staying current:
-#   * `1c89193` — the CoreS3 black-panel fix. The bus arbiter was overriding DC
-#     on GPIO35 in the display-only path, so the panel never left reset: black
-#     screen, clean transcript, flush ops still counting. Below this commit
-#     every CoreS3 run is a false failure.
-#   * the migration off the deprecated `WaitiFlushSync` to `SemaphoreFlushSync`
-#     (`leak_isr` for the interrupt-executor flush, `leak_thread` for the flush
-#     thread), matching this crate's own harness.
-#   * follows oxivgl back to the async render loop, i.e. the API this branch
-#     restores.
-#
-# The pin is **mutual**: m5stack-core points its own oxivgl dev-dependency back
-# here. That builds — a git dependency's dev-deps are not fetched. Re-pin to an
-# m5stack-core master sha once its side merges; until then expect this rev to go
-# unreachable if that branch is rebased or squashed.
-m5stack-core = { git = "http://forgejo:3000/emobotics/m5stack-core.git", rev = "cdf301bb6fb5ae2a756ab295aef62f06f468e858", default-features = false, features = ["display", "psram", "console-serial", "panic-handler", "identity"] }
+m5stack-core = { git = "http://forgejo:3000/emobotics/m5stack-core.git", rev = "dfdcdc1a48e3816e707962df32c9c8faaf3eb7b5", default-features = false, features = ["display", "psram", "console-serial", "panic-handler", "identity"] }
 
 # esp-hal family — stock crates.io for the published library; redirected to the
 # emobotics `local-1.2` fork (SPI/DMA flush fixes, rebased onto upstream 1.2.1)
@@ -176,18 +155,18 @@ m5stack-core = { git = "http://forgejo:3000/emobotics/m5stack-core.git", rev = "
 # root, so m5stack-core's own table cannot bring its esp-hal here — without this
 # line the RC test would build the old esp-hal against the new BSP and pass.
 [patch.crates-io]
-esp-hal                = { git = "https://github.com/emobotics-dev/esp-hal.git", rev = "418b74ac080ffe00176a14c6224b405a3282d61a" }
-esp-radio              = { git = "https://github.com/emobotics-dev/esp-hal.git", rev = "418b74ac080ffe00176a14c6224b405a3282d61a" }
+esp-hal                = { git = "https://github.com/emobotics-dev/esp-hal.git", rev = "3853d8b7924cb847406730a9413f3a9df8b759de" }
+esp-radio              = { git = "https://github.com/emobotics-dev/esp-hal.git", rev = "3853d8b7924cb847406730a9413f3a9df8b759de" }
 # Must be patched alongside the rest: esp-radio depends on this by *path* inside
 # the fork, so without this line our direct crates.io dep would resolve to a
 # second, distinct copy. The `esp_rtos_semaphore_*` registration is link-time, so
 # two copies is a duplicate/undefined-symbol link failure, not a version warning.
-esp-radio-rtos-driver  = { git = "https://github.com/emobotics-dev/esp-hal.git", rev = "418b74ac080ffe00176a14c6224b405a3282d61a" }
-esp-sync               = { git = "https://github.com/emobotics-dev/esp-hal.git", rev = "418b74ac080ffe00176a14c6224b405a3282d61a" }
-esp-alloc              = { git = "https://github.com/emobotics-dev/esp-hal.git", rev = "418b74ac080ffe00176a14c6224b405a3282d61a" }
-esp-rom-sys            = { git = "https://github.com/emobotics-dev/esp-hal.git", rev = "418b74ac080ffe00176a14c6224b405a3282d61a" }
-esp-bootloader-esp-idf = { git = "https://github.com/emobotics-dev/esp-hal.git", rev = "418b74ac080ffe00176a14c6224b405a3282d61a" }
-esp-rtos               = { git = "https://github.com/emobotics-dev/esp-hal.git", rev = "418b74ac080ffe00176a14c6224b405a3282d61a" }
+esp-radio-rtos-driver  = { git = "https://github.com/emobotics-dev/esp-hal.git", rev = "3853d8b7924cb847406730a9413f3a9df8b759de" }
+esp-sync               = { git = "https://github.com/emobotics-dev/esp-hal.git", rev = "3853d8b7924cb847406730a9413f3a9df8b759de" }
+esp-alloc              = { git = "https://github.com/emobotics-dev/esp-hal.git", rev = "3853d8b7924cb847406730a9413f3a9df8b759de" }
+esp-rom-sys            = { git = "https://github.com/emobotics-dev/esp-hal.git", rev = "3853d8b7924cb847406730a9413f3a9df8b759de" }
+esp-bootloader-esp-idf = { git = "https://github.com/emobotics-dev/esp-hal.git", rev = "3853d8b7924cb847406730a9413f3a9df8b759de" }
+esp-rtos               = { git = "https://github.com/emobotics-dev/esp-hal.git", rev = "3853d8b7924cb847406730a9413f3a9df8b759de" }
 
 # The benchmark example only compiles against a configuration directory that
 # enables LVGL's benchmark demo; see the `demo-benchmark` feature above.

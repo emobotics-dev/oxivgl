@@ -87,32 +87,37 @@ impl ImageConfig {
             c_file.display()
         );
 
-        let mut build = cc::Build::new();
+        let mut build = c_build();
         build
             .file(&c_file)
             .define("LV_LVGL_H_INCLUDE_SIMPLE", None)
             .include(&self.lvgl_include_dir)
             .include(&self.lv_conf_dir)
             .opt_level(2);
-        // Freestanding RISC-V ESP has no stdint; oxivgl-sys ships the ILP32 shim.
-        if let Ok(shim) = std::env::var("DEP_LV_RISCV_SHIM") {
-            build.include(shim);
-        }
-        // The RISC-V ESP targets are hard-float (`riscv32imafc` / `ilp32f`).
-        // Without these the asset compiles soft-float and rust-lld refuses the
-        // final link -- "cannot link object files with different floating-point
-        // ABI" -- so the failure lands on the consumer, far from its cause.
-        // `oxivgl-sys` already passes the same pair for LVGL's own sources;
-        // an image asset is linked into the same binary and must match.
-        //
-        // Guarded on TARGET, not `cfg!`, because a build script runs on the host.
-        if std::env::var("TARGET").unwrap_or_default().starts_with("riscv32") {
-            build.flag("-march=rv32imafc").flag("-mabi=ilp32f");
-        }
         build.compile(&format!("lvgl_img_{name}"));
 
         println!("cargo:rerun-if-changed={png_path}");
     }
+}
+
+/// A C build for code linked beside LVGL: on an ESP target with `oxivgl-sys`'s own toolchain
+/// (esp-clang, llvm-ar, its flags and C library headers, passed via `links = "lv"` as
+/// `DEP_LV_ESP_*`), so everything C in the image is compiled one way; elsewhere cc's default.
+/// For a build script whose crate depends on `oxivgl-sys` directly.
+#[must_use]
+pub fn c_build() -> cc::Build {
+    let mut build = cc::Build::new();
+    if let (Ok(cc), Ok(ar), Ok(flags)) = (
+        std::env::var("DEP_LV_ESP_CC"),
+        std::env::var("DEP_LV_ESP_AR"),
+        std::env::var("DEP_LV_ESP_CFLAGS"),
+    ) {
+        build.compiler(cc).archiver(ar);
+        for f in flags.split_whitespace() {
+            build.flag(f);
+        }
+    }
+    build
 }
 
 /// Read `LV_COLOR_DEPTH` from `lv_conf.h` and return the matching

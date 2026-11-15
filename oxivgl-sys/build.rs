@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use sha2::{Digest, Sha256};
@@ -25,64 +24,49 @@ fn bindgen_clang_target(target: &str) -> String {
     }
 }
 
-fn which(bin: &str) -> Option<PathBuf> {
-    env::var_os("PATH").and_then(|paths| {
-        env::split_paths(&paths)
-            .map(|d| d.join(bin))
-            .find(|p| p.is_file())
-    })
+
+
+
+/// The C toolchain for an ESP target: esp-clang (LLVM, the compiler that builds the Rust side
+/// too), found beside the libclang `LIBCLANG_PATH` names, with no C library. LVGL sees clang's
+/// freestanding headers plus `shims/libc`, the declarations of exactly what the Rust side
+/// provides, so no GCC sysroot is involved for either board.
+struct EspC {
+    cc: PathBuf,
+    ar: PathBuf,
+    /// For the compiler and for bindgen alike (the target triple goes separately to bindgen).
+    flags: Vec<String>,
+    target: &'static str,
 }
 
-/// `riscv32-esp-elf-gcc` (newlib). Not host clang; not a crate-local stdint shim.
-fn find_riscv32_esp_elf_gcc() -> Option<PathBuf> {
-    if let Ok(p) = env::var("RISCV32_ESP_ELF_GCC") {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Some(p) = which("riscv32-esp-elf-gcc") {
-        return Some(p);
-    }
-    let mut roots = Vec::new();
-    if let Ok(p) = env::var("IDF_TOOLS_PATH") {
-        roots.push(PathBuf::from(p).join("tools/riscv32-esp-elf"));
-    }
-    if let Ok(h) = env::var("HOME") {
-        roots.push(PathBuf::from(h).join(".espressif/tools/riscv32-esp-elf"));
-    }
-    roots.push(PathBuf::from("/opt/riscv32-esp-elf"));
-    for root in roots {
-        let direct = root.join("bin/riscv32-esp-elf-gcc");
-        if direct.is_file() {
-            return Some(direct);
-        }
-        if let Ok(rd) = fs::read_dir(&root) {
-            for ent in rd.flatten() {
-                let gcc = ent.path().join("riscv32-esp-elf/bin/riscv32-esp-elf-gcc");
-                if gcc.is_file() {
-                    return Some(gcc);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn gcc_print_sysroot(gcc: &Path) -> PathBuf {
-    let out = Command::new(gcc)
-        .arg("-print-sysroot")
-        .output()
-        .unwrap_or_else(|e| panic!("{} -print-sysroot: {e}", gcc.display()));
-    assert!(
-        out.status.success(),
-        "{} -print-sysroot failed: {}",
-        gcc.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    assert!(!s.is_empty(), "{} -print-sysroot was empty", gcc.display());
-    PathBuf::from(s)
+fn esp_c(target: &str, shims_dir: &Path) -> Option<EspC> {
+    // No `-mlongcalls`: GCC's flag, which clang ignores with a warning; its Xtensa calls
+    // already go through `l32r` + `callx8`, reaching the whole address space.
+    let (target_triple, arch): (&'static str, &[&str]) = if target.starts_with("xtensa-esp32s3") {
+        ("xtensa-esp-elf", &["-mcpu=esp32s3"])
+    } else if target.starts_with("xtensa-esp32-") {
+        ("xtensa-esp-elf", &["-mcpu=esp32"])
+    } else if target.starts_with("riscv32imafc") && target.contains("none-elf") {
+        ("riscv32-esp-elf", &["-march=rv32imafc", "-mabi=ilp32f"])
+    } else {
+        return None;
+    };
+    println!("cargo:rerun-if-env-changed=LIBCLANG_PATH");
+    let lib = PathBuf::from(env::var("LIBCLANG_PATH").unwrap_or_else(|_| {
+        panic!("LIBCLANG_PATH is not set: it names esp-clang's lib dir, beside its bin/clang")
+    }));
+    let bin = lib.parent().expect("LIBCLANG_PATH has a parent").join("bin");
+    let (cc, ar) = (bin.join("clang"), bin.join("llvm-ar"));
+    assert!(cc.exists(), "no esp-clang at {} (LIBCLANG_PATH={}): the whole LLVM is needed, espup --extended-llvm", cc.display(), lib.display());
+    assert!(ar.exists(), "no llvm-ar at {}", ar.display());
+    let mut flags: Vec<String> = arch.iter().map(|f| f.to_string()).collect();
+    flags.push("-nostdlibinc".into());
+    // The shims are the whole sysroot. Without one, the driver matches the flags against
+    // esp-clang's bundled multilibs, which have no rv32imafc, and warns on every file.
+    flags.push(format!("--sysroot={}", shims_dir.display()));
+    flags.push("-isystem".into());
+    flags.push(shims_dir.join("libc").to_string_lossy().into_owned());
+    Some(EspC { cc, ar, flags, target: target_triple })
 }
 
 const LVGL_VERSION: &str = "9.5.0";
@@ -461,27 +445,21 @@ fn main() {
 
     let mut cfg = Build::new();
     let target_str = env::var("TARGET").unwrap_or_default();
-    if target_str.starts_with("xtensa-") {
-        cfg.flag("-mlongcalls");
-    }
-    let riscv_gcc = if target_str.starts_with("riscv32") {
-        find_riscv32_esp_elf_gcc()
-    } else {
-        None
-    };
-    if target_str.starts_with("riscv32") {
-        let gcc = riscv_gcc.clone().unwrap_or_else(|| {
-            panic!(
-                "riscv32-esp-elf-gcc not found (PATH, RISCV32_ESP_ELF_GCC, \
-                 ~/.espressif/tools/riscv32-esp-elf, /opt/riscv32-esp-elf). \
-                 Install Espressif's RISC-V GCC (newlib); do not use host clang."
-            )
-        });
-        println!("cargo:rerun-if-env-changed=RISCV32_ESP_ELF_GCC");
-        println!("cargo:rerun-if-env-changed=IDF_TOOLS_PATH");
-        cfg.compiler(&gcc);
-        cfg.flag("-march=rv32imafc");
-        cfg.flag("-mabi=ilp32f");
+    let esp = esp_c(&target_str, &shims_dir);
+    if let Some(e) = &esp {
+        cfg.compiler(&e.cc).archiver(&e.ar).flag(format!("--target={}", e.target));
+        for f in &e.flags {
+            cfg.flag(f);
+        }
+        // For the crates that compile C against LVGL (image assets, fonts), via `links = "lv"`.
+        println!("cargo:ESP_CC={}", e.cc.display());
+        println!("cargo:ESP_AR={}", e.ar.display());
+        println!("cargo:ESP_CFLAGS=--target={} {}", e.target, e.flags.join(" "));
+        // bindgen adds the include dirs of a `clang` executable it looks up on its own
+        // (CLANG_PATH, then llvm-config, then PATH). A host clang found that way stacks its
+        // resource dir on esp-clang's: both stdint.h share one include guard, so the first
+        // takes it, defers to the second, and the second defines nothing. One clang for both.
+        env::set_var("CLANG_PATH", &e.cc);
     }
     if let Some(p) = &font_extra_src {
         add_c_files(&mut cfg, p)
@@ -535,56 +513,18 @@ fn main() {
         "-fvisibility=default",
     ];
 
-    // For Xtensa targets, auto-detect the ESP-capable clang if LIBCLANG_PATH
-    // doesn't already point to one. The system clang doesn't understand Xtensa.
     let target = env::var("TARGET").expect("Cargo build scripts always have TARGET");
-    if target.starts_with("xtensa-") {
-        let current = env::var("LIBCLANG_PATH").unwrap_or_default();
-        if !current.contains("esp") {
-            // Search common ESP clang locations (devcontainer, CI image).
-            let suffix = "toolchains/esp/xtensa-esp32-elf-clang/esp-20.1.1_20250829/esp-clang/lib";
-            let candidates = [
-                format!("{}/.rustup/{suffix}", env::var("HOME").unwrap_or_default()),
-                format!("{}/{suffix}", env::var("RUSTUP_HOME").unwrap_or_default()),
-            ];
-            for path in &candidates {
-                if std::path::Path::new(path).exists() {
-                    env::set_var("LIBCLANG_PATH", path);
-                    break;
-                }
-            }
-        }
-    }
 
     // Set correct target triple for bindgen when cross-compiling
-    let host = env::var("HOST").expect("Cargo build scripts always have HOST");
     let clang_target = bindgen_clang_target(&target);
-    let riscv_sysroot = riscv_gcc.as_ref().map(|g| gcc_print_sysroot(g));
-    let riscv_sysroot_s = riscv_sysroot
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned());
-    let riscv_include_s = riscv_sysroot
-        .as_ref()
-        .map(|p| p.join("include").to_string_lossy().into_owned());
     // Name the target even when it is the host. Without this bindgen parses with
     // whatever the loaded libclang defaults to, so a host build is correct only
     // when that happens to be a host clang: an esp-clang LIBCLANG_PATH defaults
     // to Xtensa and the host build dies on `left: 4, right: 8`.
     cc_args.push("-target");
     cc_args.push(clang_target.as_str());
-    if target != host {
-        if target.starts_with("riscv32imafc") {
-            cc_args.push("-march=rv32imafc");
-            cc_args.push("-mabi=ilp32f");
-            if let (Some(sys), Some(inc)) = (riscv_sysroot_s.as_deref(), riscv_include_s.as_deref())
-            {
-                cc_args.push("--sysroot");
-                cc_args.push(sys);
-                cc_args.push("-isystem");
-                cc_args.push(inc);
-            }
-        }
-    }
+    let esp_flags: Vec<&str> = esp.iter().flat_map(|e| e.flags.iter().map(String::as_str)).collect();
+    cc_args.extend(esp_flags);
 
     let mut additional_args = Vec::new();
     // Add SDL2 include paths for bindgen on host builds
@@ -656,6 +596,10 @@ fn main() {
         .collect();
 
     let bindings = bindings
+        // Formatted in-process, so the bindings read the same wherever they are built: by
+        // default bindgen runs an external rustfmt when it finds one and emits unformatted
+        // tokens when it does not, and every parser below would meet either.
+        .formatter(bindgen::Formatter::Prettyplease)
         .generate_comments(false)
         .derive_default(true)
         .layout_tests(false)
@@ -683,6 +627,12 @@ fn main() {
     // bindgen 0.72 emits `transmute` for signed↔unsigned bitfield casts;
     // newer rustc warns (unnecessary_transmutes). Patch to use direct casts.
     fix_bindgen_transmutes(&bindings_path);
+
+    // Before anything reads the bindings: functions returning a struct of at
+    // most 4 bytes are declared the way the C compiler returns it.
+    if let Some(e) = &esp {
+        fix_small_aggregate_returns(&bindings_path, e, &cc_args, &shims_dir.join("lvgl_sys.h"), &out_path);
+    }
 
     // Surface which built-in fonts actually made it into the bindings so
     // `oxivgl` can gate its font consts and avoid forcing every face on.
@@ -791,7 +741,9 @@ fn fix_bindgen_transmutes(path: &Path) {
             }
             end += ch.len_utf8();
         }
-        let inner = code[inner_start..end].to_string();
+        // A multi-line call carries a trailing comma (`transmute(x,)`), which would turn
+        // the replacement into a one-element tuple.
+        let inner = code[inner_start..end].trim_end().trim_end_matches(',').to_string();
         let replacement = format!("({}) as _", inner);
         code = format!("{}{}{}", &code[..start], replacement, &code[end + 1..]);
     }
@@ -859,6 +811,324 @@ fn fix_bindgen_transmutes(path: &Path) {
     }
 
     std::fs::write(path, result).unwrap();
+}
+
+// ── Small aggregate returns across the Rust/C boundary ─────────────────────
+//
+// esp-clang (22.1.4, and upstream LLVM's Xtensa target alike) returns a struct
+// of at most 4 bytes through a hidden pointer (`sret`, in the first argument
+// register), while rustc and GCC return it in a register. Bindings declared the
+// plain way then disagree with the C they call, silently: `lv_color_hex` stored
+// its result through its own argument and faulted. clang reads no option for
+// this, so the bindings follow what the compiler that built the C does.
+//
+// The answer comes from that compiler, not from a list: a probe compiled with
+// the same clang and flags as LVGL says how such a struct comes back, and every
+// bound function returning an aggregate of at most 4 bytes is declared in that
+// form, behind a safe wrapper of its original name and signature. A clang that
+// returns in registers (RISC-V; a fixed Xtensa) needs nothing and gets nothing.
+
+/// How the C compiler returns a struct of at most 4 bytes.
+#[derive(Debug, PartialEq)]
+enum SmallReturn {
+    /// In a register, as rustc expects: the plain declaration is right.
+    Registers,
+    /// Through a hidden pointer passed as the first argument.
+    Sret,
+}
+
+/// Xtensa and RISC-V ESP both pass the first six argument words in registers.
+const ARG_REGISTER_WORDS: usize = 6;
+
+/// Compiles `src` with the LVGL compiler and flags, as LLVM IR.
+fn compile_ir(e: &EspC, cc_args: &[&str], src: &str, out: &Path, name: &str) -> String {
+    let c = out.join(format!("{name}.c"));
+    let ll = out.join(format!("{name}.ll"));
+    fs::write(&c, src).unwrap();
+    // cc_args names bindgen's target triple; the C is compiled for EspC's.
+    let mut args: Vec<&str> = Vec::new();
+    let mut it = cc_args.iter();
+    while let Some(a) = it.next() {
+        if *a == "-target" {
+            it.next();
+        } else {
+            args.push(a);
+        }
+    }
+    let target = format!("--target={}", e.target);
+    let status = std::process::Command::new(&e.cc)
+        .arg(&target)
+        .args(&args)
+        .args(["-S", "-emit-llvm", "-O0", "-o"])
+        .arg(&ll)
+        .arg(&c)
+        .status()
+        .unwrap_or_else(|err| panic!("cannot run {}: {err}", e.cc.display()));
+    assert!(status.success(), "{} failed on {}", e.cc.display(), c.display());
+    fs::read_to_string(&ll).unwrap()
+}
+
+fn probe_small_return(e: &EspC, cc_args: &[&str], out: &Path) -> SmallReturn {
+    let ir = compile_ir(
+        e,
+        cc_args,
+        "struct oxivgl_s3 { unsigned char a, b, c; };\n\
+         struct oxivgl_s4 { unsigned char a, b, c, d; };\n\
+         struct oxivgl_s3 oxivgl_probe3(unsigned v) { struct oxivgl_s3 r = { v, v >> 8, v >> 16 }; return r; }\n\
+         struct oxivgl_s4 oxivgl_probe4(unsigned v) { struct oxivgl_s4 r = { v, v >> 8, v >> 16, v >> 24 }; return r; }\n",
+        out,
+        "oxivgl_small_return_probe",
+    );
+    let classify = |f: &str| {
+        let def = ir
+            .lines()
+            .find(|l| l.starts_with("define ") && l.contains(&format!("@{f}(")))
+            .unwrap_or_else(|| panic!("no definition of {f} in the probe's IR"));
+        if def.contains("sret") {
+            SmallReturn::Sret
+        } else if def.contains(" void @") {
+            panic!("{f} returns void without sret, an unknown convention: {def}")
+        } else {
+            SmallReturn::Registers
+        }
+    };
+    let (three, four) = (classify("oxivgl_probe3"), classify("oxivgl_probe4"));
+    assert_eq!(three, four, "3- and 4-byte structs return differently; unknown convention");
+    three
+}
+
+/// One `pub fn` item from an `unsafe extern "C"` block.
+struct ExternFn {
+    attrs: Vec<String>,
+    name: String,
+    /// `(name, type)` per argument, as bindgen wrote them.
+    args: Vec<(String, String)>,
+    ret: String,
+}
+
+/// Splits at commas outside any brackets.
+fn split_top_level(s: &str) -> Vec<String> {
+    let (mut parts, mut cur, mut depth, mut prev) = (Vec::new(), String::new(), 0i32, ' ');
+    for ch in s.chars() {
+        match ch {
+            '(' | '<' | '[' => depth += 1,
+            // The `>` of `->` in a function-pointer type closes nothing.
+            '>' if prev == '-' => {}
+            ')' | '>' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(ch);
+        prev = ch;
+    }
+    parts.push(cur);
+    parts.into_iter().map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()).collect()
+}
+
+fn parse_extern_fn(item: &str) -> Option<ExternFn> {
+    let mut attrs = Vec::new();
+    let mut rest = item.trim();
+    while rest.starts_with('#') {
+        let end = rest.find(']')? + 1;
+        attrs.push(rest[..end].to_owned());
+        rest = rest[end..].trim_start();
+    }
+    let rest = rest.strip_prefix("pub fn ")?;
+    let open = rest.find('(')?;
+    let name = rest[..open].trim().to_owned();
+    let (mut depth, mut close) = (0i32, None);
+    for (i, ch) in rest[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let args = split_top_level(&rest[open + 1..close])
+        .into_iter()
+        .map(|a| {
+            if a == "..." {
+                return ("...".to_owned(), String::new());
+            }
+            let (n, t) = a.split_once(':').expect("bindgen names every argument");
+            (n.trim().to_owned(), t.split_whitespace().collect::<Vec<_>>().join(" "))
+        })
+        .collect();
+    let ret = rest[close + 1..].trim().strip_prefix("->")?.trim().to_owned();
+    Some(ExternFn { attrs, name, args, ret })
+}
+
+/// The `(start, end)` byte ranges of every `unsafe extern "C" { .. }` block's body.
+fn extern_blocks(code: &str) -> Vec<(usize, usize)> {
+    const OPEN: &str = "unsafe extern \"C\" {";
+    let mut blocks = Vec::new();
+    let mut from = 0;
+    while let Some(p) = code[from..].find(OPEN) {
+        let body = from + p + OPEN.len();
+        let mut depth = 1i32;
+        let mut end = None;
+        for (i, ch) in code[body..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(body + i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = end.expect("an extern block closes");
+        blocks.push((body, end));
+        from = end;
+    }
+    blocks
+}
+
+/// `sizeof` of each named C type, from the compiler that builds LVGL.
+fn c_sizes(e: &EspC, cc_args: &[&str], header: &Path, types: &[String], out: &Path) -> Vec<usize> {
+    let mut src = format!("#include \"{}\"\n", header.display());
+    for (i, t) in types.iter().enumerate() {
+        src.push_str(&format!("const unsigned oxivgl_sz_{i} = sizeof({t});\n"));
+    }
+    let ir = compile_ir(e, cc_args, &src, out, "oxivgl_sizes");
+    (0..types.len())
+        .map(|i| {
+            let line = ir
+                .lines()
+                .find(|l| l.starts_with(&format!("@oxivgl_sz_{i} ")))
+                .unwrap_or_else(|| panic!("no size for {} in the IR", types[i]));
+            let v = line.split(" i32 ").nth(1).expect("an i32 constant");
+            v.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+        })
+        .collect()
+}
+
+/// Argument words a type takes, given the sizes of the aggregates.
+fn arg_words(ty: &str, sizes: &std::collections::BTreeMap<String, usize>) -> usize {
+    let bare = ty.rsplit("::").next().unwrap_or(ty).trim();
+    if let Some(size) = sizes.get(bare) {
+        size.div_ceil(4)
+    } else if ["u64", "i64", "f64", "c_longlong", "c_ulonglong", "c_double"].contains(&bare) {
+        // Aligned to an even register: count the worst case.
+        3
+    } else {
+        1
+    }
+}
+
+/// Rewrites the bindings so every function returning an aggregate of at most
+/// 4 bytes is called the way the C compiler built it.
+fn fix_small_aggregate_returns(path: &Path, e: &EspC, cc_args: &[&str], header: &Path, out: &Path) {
+    if probe_small_return(e, cc_args, out) == SmallReturn::Registers {
+        return;
+    }
+    let code = fs::read_to_string(path).unwrap();
+    // bindgen formats its output only where it finds rustfmt, so nothing here relies on
+    // line breaks or spacing.
+    let mut aggregates = std::collections::BTreeSet::new();
+    for kw in ["pub struct ", "pub union "] {
+        for (i, _) in code.match_indices(kw) {
+            let name: String =
+                code[i + kw.len()..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            aggregates.insert(name);
+        }
+    }
+    let blocks = extern_blocks(&code);
+    let items: Vec<(usize, usize, ExternFn)> = blocks
+        .iter()
+        .filter_map(|&(s, e)| parse_extern_fn(code[s..e].trim().trim_end_matches(';')).map(|f| (s, e, f)))
+        .filter(|(_, _, f)| aggregates.contains(&f.ret))
+        .collect();
+    // Sizes of every aggregate these functions return or take.
+    let mut types: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (_, _, f) in &items {
+        types.insert(f.ret.clone());
+        for (_, t) in &f.args {
+            let bare = t.rsplit("::").next().unwrap_or(t).trim().to_owned();
+            if aggregates.contains(&bare) {
+                types.insert(bare);
+            }
+        }
+    }
+    let types: Vec<String> = types.into_iter().collect();
+    let sizes: std::collections::BTreeMap<String, usize> =
+        types.iter().cloned().zip(c_sizes(e, cc_args, header, &types, out)).collect();
+
+    let (mut rewritten, mut tail, mut last, mut bound) = (String::new(), String::new(), 0, 0usize);
+    for (s, end, f) in &items {
+        if sizes[&f.ret] > 4 {
+            continue;
+        }
+        assert!(
+            f.args.iter().all(|(n, _)| n != "..."),
+            "{} is variadic and returns a small struct via sret: no binding can forward it",
+            f.name,
+        );
+        // The explicit pointer takes a register that clang's frontend does not
+        // count; harmless unless the arguments come near the register budget.
+        let words: usize = 1 + f.args.iter().map(|(_, t)| arg_words(t, &sizes)).sum::<usize>();
+        assert!(
+            words <= ARG_REGISTER_WORDS,
+            "{} returns a {}-byte {} via sret with {words} argument words: past the {ARG_REGISTER_WORDS} \
+             registers, clang and this binding may place its arguments differently",
+            f.name,
+            sizes[&f.ret],
+            f.ret,
+        );
+        let link = f
+            .attrs
+            .iter()
+            .filter(|a| a.contains("link_name"))
+            .find_map(|a| a.split('"').nth(1))
+            .unwrap_or(&f.name);
+        let raw = format!("{}__oxivgl_sret", f.name);
+        let params: Vec<String> = f.args.iter().map(|(n, t)| format!("{n}: {t}")).collect();
+        let names: Vec<&str> = f.args.iter().map(|(n, _)| n.as_str()).collect();
+        rewritten.push_str(&code[last..*s]);
+        rewritten.push_str(&format!(
+            "\n    #[link_name = \"{link}\"]\n    fn {raw}(oxivgl_ret: *mut {ret}{sep}{params});",
+            ret = f.ret,
+            sep = if params.is_empty() { "" } else { ", " },
+            params = params.join(", "),
+        ));
+        last = *end;
+        bound += 1;
+        tail.push_str(&format!(
+            "/// `{name}`, called the way the C compiler built it: its {size}-byte result comes\n\
+             /// back through a hidden pointer (see oxivgl-sys/build.rs).\n\
+             #[inline]\n\
+             pub unsafe fn {name}({params}) -> {ret} {{\n    \
+                 let mut oxivgl_ret = ::core::mem::MaybeUninit::<{ret}>::uninit();\n    \
+                 unsafe {{ {raw}(oxivgl_ret.as_mut_ptr(){sep}{names}) }};\n    \
+                 unsafe {{ oxivgl_ret.assume_init() }}\n}}\n",
+            name = f.name,
+            size = sizes[&f.ret],
+            ret = f.ret,
+            params = params.join(", "),
+            sep = if names.is_empty() { "" } else { ", " },
+            names = names.join(", "),
+        ));
+    }
+    // lv_color_hex and its kin exist in every LVGL: under sret, finding none means this
+    // parser failed to read the bindings, which must not pass as "nothing to do".
+    assert!(bound > 0, "the compiler returns small structs via sret, yet no binding was rewritten");
+    rewritten.push_str(&code[last..]);
+    rewritten.push('\n');
+    rewritten.push_str(&tail);
+    fs::write(path, rewritten).unwrap();
 }
 
 fn canonicalize(path: impl AsRef<Path>) -> PathBuf {
