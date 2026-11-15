@@ -112,7 +112,8 @@ pub fn c_build() -> cc::Build {
         std::env::var("DEP_LV_ESP_AR"),
         std::env::var("DEP_LV_ESP_CFLAGS"),
     ) {
-        build.compiler(cc).archiver(ar);
+        // Only the toolchain's own flags, as for LVGL itself (oxivgl-sys's build script).
+        build.compiler(cc).archiver(ar).inherit_rustflags(false);
         for f in flags.split_whitespace() {
             build.flag(f);
         }

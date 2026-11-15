@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# The GCC C toolchain, on demand: the firmware legs of ci.yml in ci-images' esp-ci-gcc
+# (`ESP_TOOLCHAIN=gcc`), where LVGL's C is compiled by Espressif's GCC and the Xtensa boards
+# link through GNU ld. Never part of routine CI (one toolchain per build, docs/toolchains.md);
+# run it before a measurement against the LLVM toolchain, and after changing oxivgl-sys's
+# toolchain selection, so this path cannot rot unseen.
+
+name: GCC toolchain
+
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_HOME: /opt/rustup
+  CARGO_HOME: /opt/cargo
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  GIT_TERMINAL_PROMPT: "0"
+
+jobs:
+  firmware:
+    name: Build with GCC (${{ matrix.board }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - board: fire27
+            target: xtensa-esp32-none-elf
+          - board: cores3
+            target: xtensa-esp32s3-none-elf
+    runs-on: [rust, esp32]
+    container: registry:3000/emobotics/ci-images/esp-ci-gcc:v1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build example getting_started1 (${{ matrix.board }})
+        run: cargo +esp -Zbuild-std=alloc,core build --target ${{ matrix.target }} --release --features ${{ matrix.board }} --example getting_started1
+
+      - name: The C was compiled by GCC and linked by GNU ld
+        run: |
+          set -eux
+          elf=target/${{ matrix.target }}/release/examples/getting_started1
+          c=$(xtensa-esp32s3-elf-readelf -p .comment "$elf"); echo "$c"
+          grep -q "GCC: (crosstool-NG esp-16.1.0" <<<"$c"
+          ! grep -q "clang version" <<<"$c"
+          ! grep -q "Linker: LLD" <<<"$c"
+
+  firmware-s31:
+    name: Build with GCC (s31)
+    runs-on: [rust, esp32]
+    container: registry:3000/emobotics/ci-images/esp-ci-gcc:v1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build oxivgl for esp32s31
+        run: cargo +esp -Zbuild-std=core,alloc build --target riscv32imafc-unknown-none-elf --release --no-default-features --features log-04,rtos-sem

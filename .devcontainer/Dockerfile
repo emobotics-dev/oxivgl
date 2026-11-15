@@ -15,7 +15,7 @@
 # Keep this tag at the version ci.yml's esp-ci carries: ci.yml's host job
 # checks that the two match. The tag is immutable (the runner fleet shares one
 # podman store with forcePull=false, so a moved tag silently goes stale).
-FROM registry:3000/emobotics/ci-images/esp-dev:v4 AS esp-toolchain
+FROM registry:3000/emobotics/ci-images/esp-dev:v5 AS esp-toolchain
 
 # Stage 2: the clco base container.
 # Despite the image name this is NOT a Claude Code redistribution — it is the
@@ -72,8 +72,8 @@ RUN chown -R claude:claude /opt/cargo \
 # ── Environment, wired into .clco-env AND .bashrc ────────────────────
 # .clco-env is sourced by tooling, .bashrc by interactive shells; both are
 # needed or a build works in one context and fails in the other.
-# /opt/esp-env.sh puts ld.lld on PATH and points LIBCLANG_PATH at esp-clang, as
-# CI's image does; the host scripts (run_tests.sh, run_host.sh, run_docs.sh)
+# /opt/esp-env.sh puts ld.lld on PATH, names the C toolchain (ESP_TOOLCHAIN=llvm) and the
+# Xtensa linkers, and points LIBCLANG_PATH at esp-clang, as CI's image does; the host scripts (run_tests.sh, run_host.sh, run_docs.sh)
 # switch to the native libclang through llvm-config themselves.
 USER claude
 RUN printf '%s\n' \

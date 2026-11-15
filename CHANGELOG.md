@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`ESP_TOOLCHAIN` selects LVGL's C toolchain on ESP targets, and is required.**
+  `llvm`: esp-clang, as before; `gcc`: Espressif's GCC, the same sources and
+  `shims/libc` headers, no sret rewrite (GCC returns small structs in registers,
+  as rustc does). The build panics without it: ci-images' `esp-ci`/`esp-dev` set
+  `llvm`, `esp-ci-gcc` sets `gcc`, and the image also names the Xtensa linker,
+  so `.cargo/config.toml` no longer does. **Breaking** for builds outside those
+  images: export `ESP_TOOLCHAIN` and the linker. What differs between the two
+  toolchains and what was measured: `docs/toolchains.md`. GCC builds on demand
+  (`.forgejo/workflows/gcc.yml`).
 - **`view::run_app_nav_encoder_fixed(…, period_ms)`: a fixed frame rate.**
   Each beat polls the views and draws at once, on an absolute grid, so every
   frame shows the newest values and the rate does not sag with load. A frame
