@@ -81,6 +81,16 @@ GCC's code is 12 % smaller and its APP-core time 4 % lower. The earlier, confoun
 GCC arms (oxivgl 0.9.2) flushed in 13.2 KiB pieces; here every arm flushes 6.4 KiB at the same
 KiB/s, so the flush size follows the oxivgl version, not the compiler.
 
+**Decision: `llvm` is the default**, and `gcc` stays for comparisons only. At the shipping `-Os`
+GCC's advantage is 12 % of code and 4 % of APP-core time, with rendering inside the noise; one
+toolchain for Rust and C is worth more than that.
+
+**Under examination: a render regression in this crate since 0.9.2.** Both built by GCC, on one
+application commit, 0.9.2 renders the same screens in about two thirds of the time of `9956fca`
+(−33 % over the run, −24 to −29 % per frame, two interleaved runs) and costs the other core 8 %
+less APP time; it flushes 13.2 KiB pieces against 6.4 KiB at the same KiB/s. The cause is being
+bisected between 0.9.2 and the toolchain rework.
+
 ## How to measure one toolchain against the other
 
 1. One source: the arms differ in the toolchain and nothing else. Diff anything swapped in.
