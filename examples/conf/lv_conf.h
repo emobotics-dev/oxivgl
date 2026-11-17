@@ -55,6 +55,9 @@
 
 /*Default display refresh period.*/
 #define LV_DEF_REFR_PERIOD  32      /*[ms]*/
+/* One more dirty area costs what ~5800 px do on a CoreS3 (5.5 ms against 0.48 ms per KiB),
+ * so areas join while their union redraws fewer extra pixels than that (patch 0010). */
+#define LV_REFR_AREA_OVERHEAD_PX 5800
 
 #define LV_DPI_DEF 130     /*[px/inch]*/
 

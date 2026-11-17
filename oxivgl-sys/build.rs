@@ -1225,6 +1225,7 @@ const LVGL_PATCHES: &[(&str, &str)] = &[
     ("0007-draw-line-clip-cull.patch", include_str!("patches/0007-draw-line-clip-cull.patch")),
     ("0008-label-ext-draw-from-font-overhang.patch", include_str!("patches/0008-label-ext-draw-from-font-overhang.patch")),
     ("0009-draw-sw-arc-ring-cull.patch", include_str!("patches/0009-draw-sw-arc-ring-cull.patch")),
+    ("0010-refr-join-area-overhead.patch", include_str!("patches/0010-refr-join-area-overhead.patch")),
 ];
 
 /// Hash of the whole patch set, stamped into an extracted tree so a later build

@@ -23,6 +23,7 @@ mod navigator_toast;
 mod obj;
 mod observer;
 mod pointer;
+mod refr;
 mod style;
 mod timer;
 mod widgets_container;
