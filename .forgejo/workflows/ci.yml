@@ -83,6 +83,13 @@ jobs:
           fi
           echo "devcontainer (esp-dev) and CI (esp-ci) share ci-images $ci"
 
+      - name: Dependencies resolve from public repositories
+        run: |
+          # A git dependency on the org's Forgejo cannot be fetched outside it.
+          if grep -rn --include=Cargo.toml 'git *= *"http://forgejo' .; then
+            echo "A git dependency points at Forgejo; pin it from github.com/emobotics-dev."
+            exit 1
+          fi
       - name: Verify the m5stack-core pin is not forked
         run: |
           # examples/common is `exclude`d from the workspace, so it cannot
